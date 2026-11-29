@@ -10,12 +10,13 @@ metadata:
     - resources-finalizer.argocd.argoproj.io
 spec:
   project: default
-  source:
-    repoURL: {{ .Values.repoURL }}
-    targetRevision: {{ .Values.targetRevision }}
-    path: gitops/manifests/platform-base/{{ .Values.env }}
-    directory:
-      recurse: true
+  sources:
+    - repoURL: {{ .Values.repoURL }}
+      targetRevision: {{ .Values.targetRevision }}
+      path: gitops/manifests/platform-base/{{ .Values.env }}
+    - repoURL: {{ .Values.repoURL }}
+      targetRevision: {{ .Values.targetRevision }}
+      path: gitops/secrets/{{ .Values.env }}   # SealedSecrets from scripts/seal-secrets.sh
   destination:
     server: https://kubernetes.default.svc
     namespace: logging
