@@ -5,12 +5,9 @@
 # ===========================================================================
 # 3. KIBANA - Deployment + Service on 5601
 # ===========================================================================
-# Disable the pre-install-kibana token-generation hook (manage-es-token.js
-# hardcodes https:// and fails against internal http:// Elasticsearch).
-# Kibana authenticates using ELASTICSEARCH_USERNAME / ELASTICSEARCH_PASSWORD
-# from the kibana-credentials SealedSecret instead.
-elasticsearchCredentialSecret: ""
-elasticsearchCertificateSecret: ""
+# Pre-install token hook is skipped via `skipHooks: true` on the Argo CD
+# Application (manage-es-token.js hardcodes https://). Kibana authenticates
+# using ELASTICSEARCH_USERNAME / ELASTICSEARCH_PASSWORD from kibana-credentials.
 elasticsearchHosts: "http://elasticsearch-master.logging.svc:9200"
 
 replicas: 1

@@ -16,6 +16,7 @@ spec:
       targetRevision: "{{ .Values.elasticStackVersion }}"
       helm:
         releaseName: kibana
+        skipHooks: true
         valueFiles:
           - $values/gitops/values/kibana/values-{{ .Values.env }}.yaml
     - repoURL: {{ .Values.repoURL }}
