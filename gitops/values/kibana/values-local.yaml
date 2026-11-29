@@ -5,9 +5,12 @@
 # ===========================================================================
 # 3. KIBANA - Deployment + Service on 5601
 # ===========================================================================
-elasticsearchSecurity:
-  auth:
-    useServiceAccountToken: false
+# Disable the pre-install-kibana token-generation hook (manage-es-token.js
+# hardcodes https:// and fails against internal http:// Elasticsearch).
+# Kibana authenticates using ELASTICSEARCH_USERNAME / ELASTICSEARCH_PASSWORD
+# from the kibana-credentials SealedSecret instead.
+elasticsearchCredentialSecret: ""
+elasticsearchCertificateSecret: ""
 elasticsearchHosts: "http://elasticsearch-master.logging.svc:9200"
 
 replicas: 1
@@ -19,8 +22,18 @@ imagePullPolicy: IfNotPresent
 protocol: http
 httpPort: 5601
 
-# Credentials come from the Ansible-created Secret, never from values.
+# Credentials come from the kibana-credentials SealedSecret, never from values.
 extraEnvs:
+  - name: ELASTICSEARCH_USERNAME
+    valueFrom:
+      secretKeyRef:
+        name: "kibana-credentials"
+        key: username
+  - name: ELASTICSEARCH_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: "kibana-credentials"
+        key: password
   - name: KIBANA_ENCRYPTION_KEY
     valueFrom:
       secretKeyRef:
@@ -35,6 +48,8 @@ kibanaConfig:
     server.host: "0.0.0.0"
     server.publicBaseUrl: "http://localhost:5601"
     elasticsearch.hosts: ["http://elasticsearch-master.logging.svc:9200"]
+    elasticsearch.username: "${ELASTICSEARCH_USERNAME}"
+    elasticsearch.password: "${ELASTICSEARCH_PASSWORD}"
     elasticsearch.requestTimeout: 90000
     # Stable key: regenerating it on every restart orphans saved objects.
     xpack.encryptedSavedObjects.encryptionKey: "${KIBANA_ENCRYPTION_KEY}"
