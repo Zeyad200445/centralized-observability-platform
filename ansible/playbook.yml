@@ -205,6 +205,29 @@
       tags: [sealed-secrets]
 
     # ---------------------------------------------------------------- 4
+    # Argo CD Core omits argocd-server, which normally creates the `default`
+    # AppProject on startup. Create it explicitly before applying root-app.yaml.
+    - name: Argo CD | Ensure default AppProject exists
+      kubernetes.core.k8s:
+        <<: *k8s_auth
+        state: present
+        definition:
+          apiVersion: argoproj.io/v1alpha1
+          kind: AppProject
+          metadata:
+            name: default
+            namespace: "{{ argocd_namespace }}"
+          spec:
+            sourceRepos:
+              - "*"
+            destinations:
+              - namespace: "*"
+                server: "*"
+            clusterResourceWhitelist:
+              - group: "*"
+                kind: "*"
+      tags: [argocd, root-app]
+
     # The only Application we ever apply by hand. `env` is overridden so the
     # same root-app.yaml serves both k3s and GKE.
     - name: Root app | Load gitops/root-app.yaml
