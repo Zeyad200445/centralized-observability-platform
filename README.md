@@ -25,6 +25,7 @@ changes are required.
 8. [Troubleshooting](#8-troubleshooting)
 9. [Teardown](#9-teardown)
 10. [Layer E — Read-Only SRE Alert-Triage Agent](#10-layer-e--read-only-sre-alert-triage-agent)
+11. [GitOps architecture, Sealed Secrets & CI](#11-gitops-architecture-sealed-secrets--ci)
 
 ---
 
@@ -57,12 +58,13 @@ changes are required.
 | `obs-gcp-exporter-sa` | `modules/iam` | `roles/monitoring.viewer` only |
 | Workload Identity binding | `modules/iam` | `roles/iam.workloadIdentityUser` for `monitoring/gcp-exporter-sa` |
 
-### Layer B - configuration (Ansible + Jinja2 + Helm)
+### Layer B - GitOps (Ansible bootstrap + Argo CD)
 
-Three isolated namespaces, Kubernetes Secrets rendered from Jinja2, a
-ClusterRole and ClusterRoleBinding granting `get`/`list`/`watch` on nodes,
-pods, services and endpoints to the Prometheus and Filebeat service accounts,
-and four Helm releases plus one set of raw manifests.
+Ansible is now only a **bootstrap**: it installs Argo CD core (no Dex, no UI),
+the Sealed Secrets controller and one Root Application. Argo CD then reconciles
+everything under [`gitops/`](gitops/) (App-of-Apps): namespaces, RBAC,
+SealedSecrets, Elasticsearch, Logstash, Kibana, Filebeat, kube-prometheus-stack,
+the GCP exporter and a PostSync smoke test. See [section 11](#11-gitops-architecture-sealed-secrets--ci).
 
 ### Layer C - logging pipeline (`logging` namespace)
 
@@ -202,42 +204,38 @@ kubectl get nodes -o wide
 kubectl cluster-info
 ```
 
-### 3.5 Deploy the observability stacks
+### 3.5 Bootstrap GitOps and deploy the observability stacks
+
+Argo CD pulls from GitHub, so everything below must be committed and pushed
+(apps track the branch set in `gitops/root-app.yaml`).
 
 ```bash
-make deploy
+make deploy                      # 1. bootstrap: Argo CD core + Sealed Secrets + root app
+make seal                        # 2. encrypt credentials -> gitops/secrets/local/
+git add gitops/secrets && git commit -m "chore(secrets): seal local" && git push
+make gitops-sync                 # 3. hard-refresh Argo CD
+make gitops-wait                 # 4. block until every app is Synced + Healthy
+make gitops-status               #    wave / sync / health table
 ```
 
-Equivalent to:
+`make deploy` is equivalent to:
 
 ```bash
 ansible-galaxy install -r ansible/requirements.yml
 KUBECONFIG=$PWD/.floci/kubeconfig ansible-playbook \
-  -i ansible/inventory/hosts.ini \
-  ansible/playbook.yml \
+  -i ansible/inventory/hosts.ini ansible/playbook.yml \
   -e kubeconfig_path=$PWD/.floci/kubeconfig
 ```
 
-The playbook creates the three namespaces, the Secrets, the RBAC, then
-installs Elasticsearch, Logstash, Kibana, Filebeat, kube-prometheus-stack and
-the GCP exporter. First run takes 10-20 minutes, almost all of it pulling
-images.
+`make seal` runs `scripts/seal-secrets.sh local`; it reads `ELASTIC_PASSWORD`
+and `GRAFANA_ADMIN_PASSWORD` from the environment (or prompts) and needs
+`kubeseal`. First sync takes 10-20 minutes, almost all of it pulling images.
 
-Deploy one half only:
-
-```bash
-make deploy-logging      # --tags logging
-make deploy-monitoring   # --tags monitoring
-make check               # --check --diff, changes nothing
-```
-
-Inspect exactly what Helm received - the rendered Jinja2 output is written to
-disk before being applied:
+Change the platform by changing `gitops/` in git, never with `kubectl`
+(`selfHeal: true` reverts manual changes). To inspect what Helm renders:
 
 ```bash
-cat ansible/rendered/elk-values.yml
-cat ansible/rendered/monitoring-values.yml
-cat ansible/rendered/gcp-exporter.yml
+helm template kibana elastic/kibana --version 8.5.1 -f gitops/values/kibana/values-local.yaml
 ```
 
 ### 3.6 Deploy the test workload
@@ -256,7 +254,8 @@ emitting levelled application logs including a multi-line stack trace.
 make all
 ```
 
-Runs `up -> local-apply -> kubeconfig -> deploy -> workload -> smoke`.
+Runs `gitops-secrets-check -> up -> local-apply -> kubeconfig -> deploy -> gitops-wait -> workload -> smoke`.
+SealedSecrets must already be committed for the target environment (`gitops-secrets-check` fails fast with instructions otherwise), because Argo CD cannot bring up Elasticsearch without them.
 
 ---
 
@@ -416,36 +415,34 @@ make gcp-apply
 
 Budget 15-25 minutes: GKE cluster creation dominates.
 
-### 5.6 Get credentials and deploy the same playbook
+### 5.6 Get credentials and bootstrap GitOps on GKE
 
 ```bash
 make gcp-kubeconfig
 ```
 
-which expands to:
+Set your real project ID **once** (the GKE manifests ship with the `obs-local` placeholder):
 
 ```bash
-gcloud container clusters get-credentials \
-  $(terraform -chdir=terraform/environments/gcp output -raw cluster_name) \
-  --region $(terraform -chdir=terraform/environments/gcp output -raw region) \
-  --project $(terraform -chdir=terraform/environments/gcp output -raw project_id)
+sed -i 's/obs-local/YOUR_PROJECT_ID/g' gitops/manifests/gcp-exporter/gke/gcp-exporter.yaml gitops/values/kube-prometheus-stack/values-gke.yaml
 ```
 
-Then run the **same** playbook, pointing it at the cloud Terraform state so it
-picks up the real exporter service account email:
+Then bootstrap with the cloud Terraform state, seal the GKE secrets, push, and let Argo CD sync with `values-gke.yaml`:
 
 ```bash
 ansible-playbook -i ansible/inventory/hosts.ini ansible/playbook.yml \
   -e kubeconfig_path=$HOME/.kube/config \
   -e is_emulated=false \
-  -e terraform_env_dir=$PWD/terraform/environments/gcp \
-  -e storage_class=standard-rwo
+  -e terraform_env_dir=$PWD/terraform/environments/gcp
+make seal GITOPS_ENV=gke
+git add gitops && git commit -m "chore: gke project id and sealed secrets" && git push
+make gitops-wait KUBECONFIG_FILE=$HOME/.kube/config
 ```
 
-Setting `is_emulated=false` flips every environment-dependent default at once:
-three Elasticsearch replicas instead of one, hard anti-affinity, TLS between
-ELK components, real Workload Identity annotations on the exporter service
-account, Alertmanager enabled, longer retention and larger volumes.
+`is_emulated=false` (also read from Terraform's `emulated` output) makes the root app
+use `values-gke.yaml`: three Elasticsearch replicas, hard anti-affinity, TLS between ELK
+components, Workload Identity on the exporter service account, Alertmanager enabled,
+longer retention and larger volumes.
 
 Deploy the workload and verify:
 
@@ -487,8 +484,9 @@ centralized-observability-platform/
 ├── README.md                      this file
 ├── Makefile                       every workflow, local and cloud
 ├── docker-compose.yml             floci-gcp emulator + docker.sock mount
-├── .gitignore                     state, kubeconfigs, secrets, rendered output
+├── .gitignore                     state, kubeconfigs, secrets, plaintext guards
 ├── scripts/
+│   ├── seal-secrets.sh            plaintext -> SealedSecrets via kubeseal
 │   ├── wait-for-emulator.sh       health gate + socket passthrough check
 │   └── smoke-test.sh              end-to-end verification of both pipelines
 ├── terraform/
@@ -500,16 +498,21 @@ centralized-observability-platform/
 │   └── environments/
 │       ├── local/                 emulator endpoints, local state
 │       └── gcp/                   ADC, GCS backend, tfvars example
-├── ansible/
+├── ansible/                       GitOps BOOTSTRAP only
 │   ├── ansible.cfg
-│   ├── requirements.yml           kubernetes.core, community.general, ansible.posix
+│   ├── requirements.yml           kubernetes.core
 │   ├── inventory/hosts.ini        localhost; the cluster is reached via API
-│   ├── group_vars/all.yml         every tunable in one place
-│   ├── playbook.yml               namespaces, secrets, RBAC, Helm, exporter
-│   └── templates/
-│       ├── elk-values.yml.j2      values for all four Elastic releases
-│       ├── monitoring-values.yml.j2  kube-prometheus-stack values
-│       └── gcp-exporter.yml.j2    exporter manifests + ServiceMonitor
+│   ├── group_vars/all.yml         bootstrap vars (+ legacy triage vars, pending migration)
+│   ├── playbook.yml               argocd ns, Argo CD core, Sealed Secrets, default AppProject, root app
+│   └── templates/                 triage-*.yml.j2 only (legacy, pending Layer E migration)
+├── gitops/                        everything Argo CD reconciles
+│   ├── root-app.yaml              App-of-Apps root
+│   ├── apps/                      Helm chart whose templates are the child Applications
+│   ├── values/<component>/        values-local.yaml / values-gke.yaml
+│   ├── manifests/                 platform-base (ns, RBAC) and gcp-exporter, per env
+│   ├── secrets/<env>/             SealedSecrets (encrypted, safe to commit)
+│   └── hooks/smoke-test-job.yaml  PostSync smoke test
+├── .github/workflows/gitops-ci.yml  yamllint, shellcheck, helm lint, kubeconform, Trivy
 └── workloads/
     ├── test-app.yaml              nginx + exporter sidecar + load gen + logger
     └── vprofile.yaml              5-tier VProfile workload (feat/vprofile-k8s-observability)
@@ -519,23 +522,21 @@ centralized-observability-platform/
 
 ## 7. Configuration reference
 
-Everything tunable lives in `ansible/group_vars/all.yml`. The highest-value
-knobs:
+Platform tunables live in `gitops/values/<component>/values-<env>.yaml`
+(`local` for k3s, `gke` for GKE). Ansible only keeps bootstrap settings in
+`ansible/group_vars/all.yml` (`kubeconfig_path`, `terraform_*`, `is_emulated`).
+The highest-value knobs:
 
-| Variable | Default (local) | Meaning |
+| Where | Setting | Meaning |
 |---|---|---|
-| `is_emulated` | `true` | Master switch. Flips replicas, storage class, TLS, anti-affinity, Workload Identity |
-| `storage_class` | `local-path` | `standard-rwo` on GKE |
-| `elastic_stack_version` | `8.5.1` | Elastic chart **and** image version |
-| `kube_prometheus_stack_version` | `65.5.1` | Chart version, pinned deliberately |
-| `prometheus_scrape_interval` | `15s` | Global scrape interval |
-| `logstash_index_pattern` | `logstash-k8s` | Daily index becomes `logstash-k8s-YYYY.MM.dd` |
-| `gcp_exporter_metric_prefixes` | 8 prefixes | **Main cost driver.** Each prefix is one Monitoring API call per scrape |
-| `gcp_exporter_scrape_interval` | `5m` | Deliberately not 15s; see below |
-| `triage_agent_enabled` | `false` | Feature flag for Layer E (triage namespace, MCP servers, Alertmanager webhook) |
-| `triage_llm_model` | `gemini-3.5-flash-lite` | LLM model invoked via OpenAI-compatible endpoint |
-| `triage_max_tool_calls` | `8` | Hard cap on MCP tool calls per alert triage run |
-| `triage_cooldown_minutes` | `10` | Per-fingerprint deduplication window |
+| `gitops/root-app.yaml` | `env` parameter | `local` or `gke`; selects the values files (set by the playbook from `is_emulated`) |
+| `gitops/apps/values.yaml` | `elasticStackVersion` | `8.5.1`, Elastic chart **and** image version |
+| `gitops/apps/values.yaml` | `kubePrometheusStackVersion` | `65.5.1`, pinned deliberately |
+| `values-<env>.yaml` (kps) | `scrapeInterval` | Global scrape interval (`15s`) |
+| `values-<env>.yaml` (logstash) | index pattern | Daily index `logstash-k8s-YYYY.MM.dd` |
+| `manifests/gcp-exporter/<env>` | metric prefixes | **Main cost driver.** Each prefix is one Monitoring API call per scrape |
+| `make` | `GITOPS_ENV`, `GITOPS_APPS`, `GITOPS_WAIT_TIMEOUT` | Environment, expected app count and wait budget for `gitops-wait` |
+| `gitops/root-app.yaml`, `gitops/apps/values.yaml` | `targetRevision` | Git branch Argo CD tracks; change to `main` after merging |
 
 ### Why the GCP exporter scrapes every 5 minutes, not 15 seconds
 
@@ -547,17 +548,10 @@ resolution.
 
 ### Secrets
 
-The `vault_*` variables in `group_vars/all.yml` are development defaults.
-Before sharing this repository:
-
-```bash
-ansible-vault encrypt_string 'YourRealPassword' --name 'vault_elastic_password'
-```
-
-Move the output into `ansible/group_vars/vault.yml` and run with
-`--vault-password-file`. Nothing else needs to change: the playbook already
-reads these through variables and writes them into Kubernetes Secrets with
-`no_log: true`.
+No plaintext credentials live in git. Secrets are encrypted with
+[Sealed Secrets](https://github.com/bitnami-labs/sealed-secrets) by
+`scripts/seal-secrets.sh <env>` (see [section 11](#11-gitops-architecture-sealed-secrets--ci)).
+If you ever committed the old development passwords, rotate them: they remain in git history.
 
 ---
 
@@ -597,7 +591,7 @@ kubectl -n workload logs deploy/nginx-demo -c nginx  # is anything being logged?
 
 A `_grokparsefailure` tag on documents means the access log format and the
 Grok pattern have diverged. They are cross-referenced in `workloads/test-app.yaml`
-and `ansible/templates/elk-values.yml.j2`; change both together.
+and `gitops/values/logstash/values-<env>.yaml`; change both together.
 
 **Prometheus shows the GCP exporter as `DOWN`**
 Locally this is expected to carry no real data - floci-gcp emulates the
@@ -670,3 +664,49 @@ make triage-eval     # Run 4-fault injection evaluation harness
 ### Layer E — Live Local Verification & Multi-Namespace Scope
 - **Multi-Namespace Read-Only Visibility:** The `kubernetes-mcp` server (`ClusterRole/obs-triage-reader`) inspects workloads, events, and pod statuses across all platform namespaces (`workload`, `logging`, `monitoring`, `triage`), while strictly denying access to `secrets`, `configmaps`, `kube-system`, and all mutating verbs.
 - **Verified Locally (`floci-gcp` + `k3s`):** Deployed end-to-end via `make triage-build && make triage-deploy` and validated against live firing alerts from `Alertmanager` (e.g., `PrometheusOperatorRejectedResources` triaged in **11.31s / 5 tool calls** with `medium` confidence and safe `kubectl` commands; `Watchdog` triaged in **9.93s / 1 tool call** with `high` confidence), persisting structured `TriageNote` reports (`.md` & `.json`) to `/data/triage`.
+
+---
+
+## 11. GitOps architecture, Sealed Secrets & CI
+
+```mermaid
+flowchart LR
+  TF[Terraform<br/>VPC, IAM, GKE or floci k3s] --> AN[Ansible bootstrap<br/>make deploy]
+  AN --> ARGO[Argo CD core]
+  AN --> SS[Sealed Secrets controller]
+  AN --> ROOT[root-app.yaml]
+  ROOT --> W0[wave 0 platform-base<br/>namespaces, RBAC, SealedSecrets]
+  W0 --> W1[wave 1 Elasticsearch] --> W2[wave 2 Logstash] --> W3[wave 3 Filebeat, Kibana]
+  W3 --> W4[wave 4 kube-prometheus-stack] --> W5[wave 5 gcp-exporter] --> W6[wave 6 smoke-test<br/>PostSync Job]
+```
+
+**Flow:** Terraform stays untouched and owns infrastructure. Ansible installs Argo CD core (no Dex, no UI,
+small enough for a 16GB laptop), the Sealed Secrets controller (upstream `controller.yaml`), the `default`
+AppProject and the root app. From then on git is the source of truth and every app uses
+`syncPolicy.automated` with `selfHeal: true` and `prune: true`.
+
+**Sealed Secrets workflow:**
+
+```bash
+export ELASTIC_PASSWORD=... GRAFANA_ADMIN_PASSWORD=...
+make seal GITOPS_ENV=local        # == scripts/seal-secrets.sh local, needs kubeseal + a running controller
+git add gitops/secrets && git commit -m "chore(secrets): seal" && git push
+```
+
+The script pipes plaintext straight into `kubeseal` (never to disk) and writes five encrypted manifests to
+`gitops/secrets/<env>/`. Back up the controller key; losing it makes every SealedSecret undecryptable.
+`gitops/secrets/**/*.plain*` and `*.key` are git-ignored as guards.
+
+**CI** (`.github/workflows/gitops-ci.yml`, on pull requests touching `gitops/`, `ansible/` or the seal script):
+`yamllint`, `shellcheck` on `scripts/seal-secrets.sh`, `helm lint` plus `helm template | kubeconform` for
+both environments (including the upstream charts with our values), and a Trivy config scan of `gitops/`.
+Tool and action versions are pinned.
+
+**Day-2 targets:** `make gitops-status`, `make gitops-sync` (hard refresh), `make gitops-wait`.
+The PostSync smoke test is wired as the wave-6 `smoke-test` app; `./scripts/smoke-test.sh` remains the full
+end-to-end check with traffic generation.
+
+**Next step (tracked): Layer E / Triage GitOps migration.** The triage agent is not deployed by Ansible any
+more; `make triage-deploy` exits with a notice. Moving it into `gitops/` (manifests, `triage` namespace and the
+`triage-llm-credentials` / `triage-es-credentials` SealedSecrets) is the next planned change. The legacy
+`ansible/templates/triage-*.yml.j2` files and matching vars are kept for that migration.

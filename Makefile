@@ -124,36 +124,58 @@ gcp-kubeconfig: ## Fetch real GKE credentials via gcloud
 
 # ==============================  ANSIBLE  ===================================
 .PHONY: galaxy
-galaxy: ## Install the Ansible collections (kubernetes.core, community.general)
+galaxy: ## Install the Ansible collections (kubernetes.core)
 	ansible-galaxy install -r $(ANSIBLE_DIR)/requirements.yml
 
 .PHONY: deploy
-deploy: galaxy ## Namespaces + Secrets + RBAC + ELK + Prometheus/Grafana
+deploy: galaxy ## GitOps bootstrap: Argo CD core + Sealed Secrets + root app
 	KUBECONFIG=$(KUBECONFIG_FILE) ansible-playbook \
 	  -i $(ANSIBLE_DIR)/inventory/hosts.ini \
 	  $(ANSIBLE_DIR)/playbook.yml \
 	  -e kubeconfig_path=$(KUBECONFIG_FILE)
 
-.PHONY: deploy-logging
-deploy-logging: galaxy ## Deploy only the ELK logging pipeline
-	KUBECONFIG=$(KUBECONFIG_FILE) ansible-playbook \
-	  -i $(ANSIBLE_DIR)/inventory/hosts.ini \
-	  $(ANSIBLE_DIR)/playbook.yml --tags logging \
-	  -e kubeconfig_path=$(KUBECONFIG_FILE)
+# ===============================  GITOPS  ===================================
+# After `make deploy` (bootstrap), Argo CD owns the platform. These targets
+# only observe or nudge it; change the cluster by changing git.
+GITOPS_ENV         ?= local
+GITOPS_APPS        ?= 9
+GITOPS_WAIT_TIMEOUT ?= 1800
 
-.PHONY: deploy-monitoring
-deploy-monitoring: galaxy ## Deploy only the Prometheus/Grafana metrics pipeline
-	KUBECONFIG=$(KUBECONFIG_FILE) ansible-playbook \
-	  -i $(ANSIBLE_DIR)/inventory/hosts.ini \
-	  $(ANSIBLE_DIR)/playbook.yml --tags monitoring \
-	  -e kubeconfig_path=$(KUBECONFIG_FILE)
+.PHONY: seal
+seal: ## Seal secrets for GITOPS_ENV into gitops/secrets/ (needs kubeseal)
+	$(ROOT_DIR)/scripts/seal-secrets.sh $(GITOPS_ENV)
 
-.PHONY: check
-check: galaxy ## Dry-run the playbook (--check --diff)
-	KUBECONFIG=$(KUBECONFIG_FILE) ansible-playbook \
-	  -i $(ANSIBLE_DIR)/inventory/hosts.ini \
-	  $(ANSIBLE_DIR)/playbook.yml --check --diff \
-	  -e kubeconfig_path=$(KUBECONFIG_FILE)
+.PHONY: gitops-secrets-check
+gitops-secrets-check:
+	@git ls-files --error-unmatch gitops/secrets/$(GITOPS_ENV)/*.yaml >/dev/null 2>&1 || { \
+	  echo "No committed SealedSecrets in gitops/secrets/$(GITOPS_ENV)/."; \
+	  echo "Run: make deploy && make seal && git add gitops/secrets && git commit && git push"; \
+	  echo "then re-run this target."; exit 1; }
+
+.PHONY: gitops-status
+gitops-status: ## Show Argo CD applications (wave, sync, health)
+	@KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n argocd get applications \
+	  -o custom-columns='NAME:.metadata.name,WAVE:.metadata.annotations.argocd\.argoproj\.io/sync-wave,SYNC:.status.sync.status,HEALTH:.status.health.status'
+
+.PHONY: gitops-sync
+gitops-sync: ## Force Argo CD to re-read git (hard refresh) for every application
+	@KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n argocd get applications -o name \
+	  | xargs -r -I{} env KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n argocd annotate {} argocd.argoproj.io/refresh=hard --overwrite
+
+.PHONY: gitops-wait
+gitops-wait: ## Block until all Argo CD apps are Synced and Healthy (GITOPS_WAIT_TIMEOUT s)
+	@echo "Waiting up to $(GITOPS_WAIT_TIMEOUT)s for $(GITOPS_APPS) Argo CD apps to be Synced+Healthy..."
+	@end=$$(( $$(date +%s) + $(GITOPS_WAIT_TIMEOUT) )); \
+	while :; do \
+	  out=$$(KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n argocd get applications \
+	    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.sync.status}{" "}{.status.health.status}{"\n"}{end}' 2>/dev/null); \
+	  total=$$(printf '%s\n' "$$out" | grep -c .); \
+	  bad=$$(printf '%s\n' "$$out" | awk 'NF && !($$2=="Synced" && $$3=="Healthy")' | wc -l | tr -d ' '); \
+	  echo "  apps=$$total/$(GITOPS_APPS) not-ready=$$bad"; \
+	  if [ "$$total" -ge "$(GITOPS_APPS)" ] && [ "$$bad" -eq 0 ]; then echo "GitOps converged."; $(MAKE) --no-print-directory gitops-status; exit 0; fi; \
+	  if [ $$(date +%s) -ge $$end ]; then echo "Timed out waiting for GitOps convergence:"; $(MAKE) --no-print-directory gitops-status; exit 1; fi; \
+	  sleep 15; \
+	done
 
 # ==============================  WORKLOAD  ==================================
 # Switch workload dynamically: WORKLOAD=nginx (default) | WORKLOAD=vprofile
@@ -200,7 +222,7 @@ pods: ## Show pods in all three namespaces
 
 # ===============================  LIFECYCLE  ================================
 .PHONY: all
-all: up local-apply kubeconfig deploy workload smoke ## Full local bring-up
+all: gitops-secrets-check up local-apply kubeconfig deploy gitops-wait workload smoke ## Full local bring-up (needs committed SealedSecrets)
 
 .PHONY: clean
 clean: local-destroy nuke ## Tear everything down
@@ -215,7 +237,7 @@ triage-build:
 	docker save obs-mcp-servers:local obs-triage-agent:local | docker exec -i "$$K3S_CONTAINER" ctr images import -
 
 triage-deploy:
-	(cd ansible && ansible-playbook playbook.yml -e triage_agent_enabled=true --tags triage)
+	@echo "Triage layer is not deployed by Ansible any more; GitOps migration is the next step (see README)."; exit 1
 
 triage-logs:
 	KUBECONFIG=.floci/kubeconfig kubectl -n triage logs -l app=triage-agent --tail=50 -f

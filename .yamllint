@@ -1,0 +1,15 @@
+extends: relaxed
+
+rules:
+  line-length: disable
+  indentation: disable
+  comments: disable
+  comments-indentation: disable
+  empty-lines: disable
+  document-start: disable
+  truthy:
+    check-keys: false
+
+ignore: |
+  gitops/apps/templates/
+  ansible/templates/

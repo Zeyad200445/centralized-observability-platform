@@ -12,6 +12,7 @@ root-app.yaml  ->  apps/ (Helm chart; templates = child Applications)
 | 3 | filebeat, kibana | elastic/filebeat, elastic/kibana |
 | 4 | kube-prometheus-stack | includes alert rules (additionalPrometheusRulesMap) |
 | 5 | gcp-exporter | manifests/gcp-exporter/<env> |
+| 6 | smoke-test | hooks/ (PostSync Job: Elasticsearch, Kibana, Prometheus checks) |
 
 Environment: `env` parameter in root-app.yaml (`local` | `gke`) selects `values-<env>.yaml`.
 Secrets: run `scripts/seal-secrets.sh <env>` (repo root) and commit gitops/secrets/<env>/.
@@ -21,7 +22,7 @@ Requires Argo CD >= 2.6 (multi-source) with Application health checks.
 
 `gitops/hooks/smoke-test-job.yaml` is an Argo CD `PostSync` hook `Job` (`argocd.argoproj.io/hook: PostSync`) that validates Elasticsearch health, Kibana `/api/status`, and Prometheus readiness/targets from inside the cluster.
 
-- **Wire into Argo CD:** add an Application (e.g., at sync-wave `6`) pointing at `path: gitops/hooks` so it runs automatically after wave 5 (`gcp-exporter`).
+- **Wired into Argo CD:** the wave-6 `smoke-test` Application (`apps/templates/smoke-test.yaml`) points at `gitops/hooks`, so the Job runs automatically after each sync of that app.
 - **Run manually:**
   ```bash
   kubectl delete job gitops-smoke-test -n logging --ignore-not-found
