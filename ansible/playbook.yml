@@ -41,10 +41,13 @@
     argocd_version: "v2.13.3"
     argocd_core_manifest_url: "https://raw.githubusercontent.com/argoproj/argo-cd/{{ argocd_version }}/manifests/core-install.yaml"
 
-    sealed_secrets_chart_repo: "https://bitnami-labs.github.io/sealed-secrets"
-    sealed_secrets_chart_version: "2.16.2"
+    # Official upstream release manifest (the old bitnami-labs.github.io Helm
+    # repo returns 404). It deploys Deployment/Service `sealed-secrets-controller`
+    # in kube-system, which is exactly the default `kubeseal` looks for.
+    sealed_secrets_version: "v0.27.3"
+    sealed_secrets_manifest_url: "https://github.com/bitnami-labs/sealed-secrets/releases/download/{{ sealed_secrets_version }}/controller.yaml"
     sealed_secrets_namespace: kube-system
-    sealed_secrets_release: sealed-secrets   # also the controller name kubeseal expects
+    sealed_secrets_controller: sealed-secrets-controller
 
     root_app_file: "{{ playbook_dir }}/../gitops/root-app.yaml"
 
@@ -179,23 +182,26 @@
       tags: [argocd]
 
     # ---------------------------------------------------------------- 3
-    - name: Sealed Secrets | Install the controller
-      kubernetes.core.helm:
+    - name: Sealed Secrets | Install the controller (official release manifest)
+      kubernetes.core.k8s:
         <<: *k8s_auth
-        name: "{{ sealed_secrets_release }}"
-        chart_ref: sealed-secrets
-        chart_repo_url: "{{ sealed_secrets_chart_repo }}"
-        chart_version: "{{ sealed_secrets_chart_version }}"
-        release_namespace: "{{ sealed_secrets_namespace }}"
-        create_namespace: false
-        release_values:
-          # Fixed name so `kubeseal` finds it without extra flags.
-          fullnameOverride: "{{ sealed_secrets_release }}"
-          resources:
-            requests: { cpu: 50m, memory: 64Mi }
-            limits:   { cpu: 200m, memory: 128Mi }
-        wait: true
-        wait_timeout: 5m
+        state: present
+        src: "{{ sealed_secrets_manifest_url }}"
+      tags: [sealed-secrets]
+
+    - name: Sealed Secrets | Wait for the controller to become ready
+      kubernetes.core.k8s_info:
+        <<: *k8s_auth
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ sealed_secrets_namespace }}"
+        name: "{{ sealed_secrets_controller }}"
+      register: sealed_ctrl
+      until: >-
+        sealed_ctrl.resources | default([]) | length > 0 and
+        (sealed_ctrl.resources[0].status.readyReplicas | default(0)) >= 1
+      retries: 30
+      delay: 10
       tags: [sealed-secrets]
 
     # ---------------------------------------------------------------- 4
@@ -225,7 +231,7 @@
           - "=============================================================="
           - "  GitOps bootstrap complete (env={{ argocd_env }})"
           - "=============================================================="
-          - "  Argo CD core {{ argocd_version }} in ns/{{ argocd_namespace }}; Sealed Secrets in ns/{{ sealed_secrets_namespace }}"
+          - "  Argo CD core {{ argocd_version }} in ns/{{ argocd_namespace }}; Sealed Secrets {{ sealed_secrets_version }} in ns/{{ sealed_secrets_namespace }}"
           - "  Root app applied from gitops/root-app.yaml"
           - ""
           - "  1. scripts/seal-secrets.sh {{ argocd_env }}   # then commit gitops/secrets/"

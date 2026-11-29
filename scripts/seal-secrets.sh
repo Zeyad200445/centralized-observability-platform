@@ -17,7 +17,7 @@
 #
 # Optional controller settings:
 #   SEALED_SECRETS_NS        default: kube-system
-#   SEALED_SECRETS_NAME      default: sealed-secrets
+#   SEALED_SECRETS_NAME      default: sealed-secrets-controller (upstream controller.yaml)
 #   SEALED_SECRETS_CERT      path to a PEM cert (offline sealing, no cluster)
 #   KUBECONFIG / KUBE_CONTEXT as usual for kubectl
 #
@@ -37,7 +37,7 @@ done
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/gitops/secrets/${ENV_NAME}"
 CTRL_NS="${SEALED_SECRETS_NS:-kube-system}"
-CTRL_NAME="${SEALED_SECRETS_NAME:-sealed-secrets}"
+CTRL_NAME="${SEALED_SECRETS_NAME:-sealed-secrets-controller}"
 mkdir -p "$OUT_DIR"
 
 need() { # VAR - prompt silently if not exported
