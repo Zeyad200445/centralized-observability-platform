@@ -12,7 +12,7 @@ data:
     server.host: "0.0.0.0"
     server.publicBaseUrl: "http://localhost:5601"
     elasticsearch.hosts: ["http://elasticsearch-master.logging.svc:9200"]
-    elasticsearch.username: "${ELASTICSEARCH_USERNAME}"
+    elasticsearch.username: "kibana_system"
     elasticsearch.password: "${ELASTICSEARCH_PASSWORD}"
     elasticsearch.requestTimeout: 90000
     # Stable key: regenerating it on every restart orphans saved objects.
