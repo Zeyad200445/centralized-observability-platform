@@ -103,7 +103,7 @@ jobs:
 
       - name: Render & validate upstream charts with values-${{ matrix.env }}.yaml
         run: |
-          for chart in elasticsearch logstash kibana filebeat; do
+          for chart in elasticsearch logstash filebeat; do
             echo "Validating elastic/${chart} (${{ matrix.env }})..."
             helm template "${chart}" "elastic/${chart}" \
               --version 8.5.1 \

@@ -1,4 +1,6 @@
 # Sync wave 3: Kibana only needs Elasticsearch; runs alongside Filebeat.
+# Deployed from native manifests (gitops/manifests/kibana) instead of the
+# elastic/kibana 8.5.1 Helm chart to avoid its broken pre-install-kibana hook.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -10,18 +12,10 @@ metadata:
     - resources-finalizer.argocd.argoproj.io
 spec:
   project: default
-  sources:
-    - repoURL: https://helm.elastic.co
-      chart: kibana
-      targetRevision: "{{ .Values.elasticStackVersion }}"
-      helm:
-        releaseName: kibana
-        skipHooks: true
-        valueFiles:
-          - $values/gitops/values/kibana/values-{{ .Values.env }}.yaml
-    - repoURL: {{ .Values.repoURL }}
-      targetRevision: {{ .Values.targetRevision }}
-      ref: values
+  source:
+    repoURL: {{ .Values.repoURL }}
+    targetRevision: {{ .Values.targetRevision }}
+    path: gitops/manifests/kibana
   destination:
     server: https://kubernetes.default.svc
     namespace: logging
