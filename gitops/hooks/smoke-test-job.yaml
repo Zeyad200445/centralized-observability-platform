@@ -88,7 +88,7 @@ spec:
               echo "PASS: Elasticsearch (${ES_SCHEME}) is healthy"
 
               echo "==> 2. Checking Kibana readiness..."
-              curl -fsS --max-time 5 "http://kibana-kibana.logging.svc:5601/api/status" >/dev/null
+              curl -fsS --max-time 5 -u "${ES_USER}:${ES_PASSWORD}" "http://kibana-kibana.logging.svc:5601/api/status" >/dev/null
               echo "PASS: Kibana is responding"
 
               echo "==> 3. Checking Prometheus readiness and targets..."

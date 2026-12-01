@@ -107,7 +107,7 @@ spec:
               memory: 2Gi
           readinessProbe:
             httpGet:
-              path: /api/status
+              path: /login
               port: http
               scheme: HTTP
             initialDelaySeconds: 30
