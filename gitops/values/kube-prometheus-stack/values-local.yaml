@@ -383,6 +383,20 @@ grafana:
 # ===========================================================================
 alertmanager:
   enabled: false
+  config:
+    route:
+      receiver: "null"
+      group_by: ["alertname", "namespace"]
+      routes:
+        - receiver: triage-agent
+          matchers: ['severity=~"warning|critical"']
+          continue: false
+    receivers:
+      - name: "null"
+      - name: triage-agent
+        webhook_configs:
+          - url: http://triage-agent.triage.svc.cluster.local:8080/alert
+            send_resolved: false
   alertmanagerSpec:
     replicas: 1
     storage:

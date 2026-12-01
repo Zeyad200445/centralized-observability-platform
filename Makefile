@@ -138,7 +138,7 @@ deploy: galaxy ## GitOps bootstrap: Argo CD core + Sealed Secrets + root app
 # After `make deploy` (bootstrap), Argo CD owns the platform. These targets
 # only observe or nudge it; change the cluster by changing git.
 GITOPS_ENV         ?= local
-GITOPS_APPS        ?= 9
+GITOPS_APPS        ?= 10
 GITOPS_WAIT_TIMEOUT ?= 1800
 
 .PHONY: seal
@@ -237,7 +237,10 @@ triage-build:
 	docker save obs-mcp-servers:local obs-triage-agent:local | docker exec -i "$$K3S_CONTAINER" ctr images import -
 
 triage-deploy:
-	@echo "Triage layer is not deployed by Ansible any more; GitOps migration is the next step (see README)."; exit 1
+	@echo "Triage is GitOps-managed (Argo CD app 'triage-agent', wave 7). Refreshing root + triage-agent..."
+	@KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n argocd annotate application root argocd.argoproj.io/refresh=hard --overwrite
+	@KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n argocd annotate application triage-agent argocd.argoproj.io/refresh=hard --overwrite 2>/dev/null || true
+	@KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n triage get pods
 
 triage-logs:
 	KUBECONFIG=.floci/kubeconfig kubectl -n triage logs -l app=triage-agent --tail=50 -f

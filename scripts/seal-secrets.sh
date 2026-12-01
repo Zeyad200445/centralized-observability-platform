@@ -12,6 +12,8 @@
 #   GRAFANA_ADMIN_PASSWORD   Grafana admin password                  (required)
 #   KIBANA_ENCRYPTION_KEY    >=32 chars; generated if unset - NOTE: sealing a
 #                            new key rotates it, so persist it if you care
+#   GEMINI_API_KEY           LLM key for the triage agent (optional: if unset,
+#                            the triage-llm-credentials secret is skipped)
 #   ELASTIC_USERNAME         default: elastic
 #   GRAFANA_ADMIN_USER       default: admin
 #
@@ -81,5 +83,14 @@ seal grafana-admin-credentials monitoring \
   "admin-user=${GRAFANA_ADMIN_USER}" "admin-password=${GRAFANA_ADMIN_PASSWORD}"
 seal grafana-es-credentials monitoring \
   "password=${ELASTIC_PASSWORD}"
+
+# Layer E (triage namespace): ES basic-auth for elasticsearch-mcp + LLM key.
+seal triage-es-credentials triage \
+  "username=${ELASTIC_USERNAME}" "password=${ELASTIC_PASSWORD}"
+if [[ -n "${GEMINI_API_KEY:-}" ]]; then
+  seal triage-llm-credentials triage "api_key=${GEMINI_API_KEY}"
+else
+  echo "skipped triage-llm-credentials (GEMINI_API_KEY not set)"
+fi
 
 echo "Done. Review and commit gitops/secrets/${ENV_NAME}/ (encrypted only)."

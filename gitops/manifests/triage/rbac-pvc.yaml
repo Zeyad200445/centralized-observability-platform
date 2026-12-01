@@ -1,0 +1,76 @@
+# Triage RBAC (read-only, no Secrets/ConfigMaps), quota and report PVC.
+# Namespace itself is created in platform-base (wave 0) so SealedSecrets can land.
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: triage-quota
+  namespace: triage
+spec:
+  hard:
+    pods: "10"
+    requests.cpu: "1500m"
+    requests.memory: "1536Mi"
+    limits.cpu: "3"
+    limits.memory: "3Gi"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: triage-agent
+  namespace: triage
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-mcp
+  namespace: triage
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: elasticsearch-mcp
+  namespace: triage
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubernetes-mcp
+  namespace: triage
+---
+# Strict Read-Only ClusterRole: NO secrets, NO configmaps, NO mutating verbs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: obs-triage-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events", "services", "namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: obs-triage-reader-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: obs-triage-reader
+subjects:
+  - kind: ServiceAccount
+    name: kubernetes-mcp
+    namespace: triage
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: triage-reports-pvc
+  namespace: triage
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: "1Gi"

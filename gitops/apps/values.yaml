@@ -6,3 +6,7 @@ targetRevision: feat/gitops-argocd
 # Pinned chart versions (from ansible/group_vars/all.yml).
 elasticStackVersion: "8.5.1"
 kubePrometheusStackVersion: "65.5.1"
+
+# Layer E: read-only alert-triage agent + MCP servers. Needs local images
+# (`make triage-build`) and the triage SealedSecrets (`make seal`).
+triageAgentEnabled: true
