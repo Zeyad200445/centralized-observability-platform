@@ -1,0 +1,23 @@
+{{- if .Values.triageAgentEnabled }}
+# Sync wave 7: read-only alert-triage agent + 3 MCP servers (needs wave-4 ServiceMonitor CRD
+# and the triage SealedSecrets from platform-base, wave 0).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: triage-agent
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "7"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: {{ .Values.repoURL }}
+    targetRevision: {{ .Values.targetRevision }}
+    path: gitops/manifests/triage
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: triage
+  {{- include "obs.syncPolicy" . | nindent 2 }}
+{{- end }}

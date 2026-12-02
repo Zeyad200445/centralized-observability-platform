@@ -53,3 +53,7 @@ agents/.venv/
 
 __pycache__/
 *.pyc
+
+# ---- GitOps ----------------------------------------------------------------
+# Guard against committing unsealed secrets next to the SealedSecrets.
+gitops/secrets/**/*.plain*

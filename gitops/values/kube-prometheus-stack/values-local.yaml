@@ -1,3 +1,7 @@
+# values-local.yaml - kube-prometheus-stack
+# Converted from ansible/templates/monitoring-values.yml.j2 (Jinja2 resolved with is_emulated=true).
+# Do not put credentials here: they come from SealedSecrets.
+
 # ===========================================================================
 # monitoring-values.yml.j2  ->  prometheus-community/kube-prometheus-stack
 #
@@ -15,7 +19,7 @@
 # Rendered output: ansible/rendered/monitoring-values.yml
 # ===========================================================================
 
-fullnameOverride: "{{ kube_prometheus_release }}"
+fullnameOverride: "kube-prometheus-stack"
 
 # ===========================================================================
 # PROMETHEUS - the time-series database
@@ -26,15 +30,15 @@ prometheus:
   # The Operator turns this spec into a StatefulSet with a PVC, which is why
   # no StatefulSet appears literally anywhere in this file.
   prometheusSpec:
-    replicas: {{ prometheus_replicas }}
+    replicas: 1
 
     # ---- THE 15s REQUIREMENT ------------------------------------------
-    scrapeInterval: "{{ prometheus_scrape_interval }}"
-    evaluationInterval: "{{ prometheus_evaluation_interval }}"
+    scrapeInterval: "15s"
+    evaluationInterval: "30s"
     scrapeTimeout: 10s
 
-    retention: "{{ prometheus_retention }}"
-    retentionSize: "{{ '8GB' if is_emulated else '80GB' }}"
+    retention: "2d"
+    retentionSize: "8GB"
 
     # ---- Service discovery --------------------------------------------
     # By default the Operator only picks up ServiceMonitors carrying this
@@ -52,30 +56,30 @@ prometheus:
     podMonitorNamespaceSelector: {}
 
     # Use the ServiceAccount Ansible created and bound to obs-cluster-reader.
-    serviceAccountName: "{{ prometheus_service_account }}"
+    serviceAccountName: "obs-prometheus"
 
     externalLabels:
-      cluster: "{{ cluster_name | default('obs-gke') }}"
-      environment: "{{ environment_name }}"
-      project: "{{ gcp_project_id }}"
+      cluster: "obs-gke"
+      environment: "local"
+      project: "obs-local"
 
     # ---- Storage: the PVC the brief requires ---------------------------
     storageSpec:
       volumeClaimTemplate:
         spec:
           accessModes: ["ReadWriteOnce"]
-          storageClassName: "{{ storage_class }}"
+          storageClassName: "local-path"
           resources:
             requests:
-              storage: "{{ prometheus_storage_size }}"
+              storage: "10Gi"
 
     resources:
       requests:
-        cpu: "{{ prometheus_resources.requests.cpu }}"
-        memory: "{{ prometheus_resources.requests.memory }}"
+        cpu: "100m"
+        memory: "256Mi"
       limits:
-        cpu: "{{ prometheus_resources.limits.cpu }}"
-        memory: "{{ prometheus_resources.limits.memory }}"
+        cpu: "500m"
+        memory: "1Gi"
 
     securityContext:
       runAsUser: 1000
@@ -88,7 +92,7 @@ prometheus:
     # is scraped with zero changes to this file. The NGINX test app uses it.
     additionalScrapeConfigs:
       - job_name: kubernetes-pods-annotated
-        scrape_interval: "{{ prometheus_scrape_interval }}"
+        scrape_interval: "15s"
         kubernetes_sd_configs:
           - role: pod
         relabel_configs:
@@ -118,8 +122,8 @@ prometheus:
 
   service:
     type: ClusterIP
-    port: {{ prometheus_port }}
-    targetPort: {{ prometheus_port }}
+    port: 9090
+    targetPort: 9090
 
 # ===========================================================================
 # NODE EXPORTER - DaemonSet on 9100
@@ -134,11 +138,11 @@ prometheus-node-exporter:
   fullnameOverride: node-exporter
 
   service:
-    port: {{ node_exporter_port }}
-    targetPort: {{ node_exporter_port }}
+    port: 9100
+    targetPort: 9100
 
   hostRootFsMount:
-    enabled: {{ 'false' if is_emulated else 'true' }}
+    enabled: false
     mountPropagation: HostToContainer
 
   # /proc and /sys are the whole point of this exporter.
@@ -159,7 +163,7 @@ prometheus-node-exporter:
   prometheus:
     monitor:
       enabled: true
-      interval: "{{ prometheus_scrape_interval }}"
+      interval: "15s"
       jobLabel: node-exporter
 
 # ===========================================================================
@@ -176,7 +180,7 @@ kube-state-metrics:
   fullnameOverride: kube-state-metrics
 
   service:
-    port: {{ kube_state_metrics_port }}
+    port: 8080
 
   collectors:
     - certificatesigningrequests
@@ -217,14 +221,20 @@ kube-state-metrics:
   prometheus:
     monitor:
       enabled: true
-      interval: "{{ prometheus_scrape_interval }}"
+      interval: "15s"
 
 # ===========================================================================
 # GRAFANA - Deployment + Service on 3000
 # ===========================================================================
 grafana:
+  # Elasticsearch datasource password injected from a SealedSecret (never in git).
+  envValueFrom:
+    ELASTIC_PASSWORD:
+      secretKeyRef:
+        name: grafana-es-credentials
+        key: password
   enabled: true
-  fullnameOverride: "{{ grafana_service }}"
+  fullnameOverride: "kube-prometheus-stack-grafana"
 
   replicas: 1
 
@@ -233,7 +243,7 @@ grafana:
   # `adminPassword:` here would write it into the Helm release Secret in
   # plaintext, where anyone with `helm get values` can read it.
   admin:
-    existingSecret: "{{ grafana_credentials_secret }}"
+    existingSecret: "grafana-admin-credentials"
     userKey: admin-user
     passwordKey: admin-password
 
@@ -242,25 +252,25 @@ grafana:
     enabled: true
     type: pvc
     accessModes: ["ReadWriteOnce"]
-    storageClassName: "{{ storage_class }}"
-    size: "{{ grafana_storage_size }}"
+    storageClassName: "local-path"
+    size: "5Gi"
 
   resources:
     requests:
-      cpu: "{{ '100m' if is_emulated else '250m' }}"
-      memory: "{{ '256Mi' if is_emulated else '512Mi' }}"
+      cpu: "100m"
+      memory: "256Mi"
     limits:
-      cpu: "{{ '500m' if is_emulated else '1000m' }}"
-      memory: "{{ '1Gi' if is_emulated else '2Gi' }}"
+      cpu: "500m"
+      memory: "1Gi"
 
   service:
     type: ClusterIP
     port: 80
-    targetPort: {{ grafana_port }}
+    targetPort: 3000
 
   grafana.ini:
     server:
-      root_url: "http://localhost:{{ grafana_port }}"
+      root_url: "http://localhost:3000"
     analytics:
       check_for_updates: false
       reporting_enabled: false
@@ -284,10 +294,10 @@ grafana:
           type: prometheus
           uid: prometheus
           access: proxy
-          url: "http://{{ prometheus_service }}.{{ monitoring_namespace }}.svc:{{ prometheus_port }}"
+          url: "http://kube-prometheus-stack-prometheus.monitoring.svc:9090"
           isDefault: false
           jsonData:
-            timeInterval: "{{ prometheus_scrape_interval }}"
+            timeInterval: "15s"
             httpMethod: POST
         # Lets Grafana query the ELK indices too, so a single pane shows the
         # metric spike and the log lines that explain it.
@@ -295,12 +305,12 @@ grafana:
           type: elasticsearch
           uid: elasticsearch
           access: proxy
-          url: "{{ elasticsearch_protocol }}://{{ elasticsearch_service }}.{{ logging_namespace }}.svc:{{ elasticsearch_port }}"
-          database: "{{ logstash_index_pattern }}-*"
+          url: "http://elasticsearch-master.logging.svc:9200"
+          database: "logstash-k8s-*"
           basicAuth: true
-          basicAuthUser: "{{ elastic_username }}"
+          basicAuthUser: "elastic"
           secureJsonData:
-            basicAuthPassword: "{{ vault_elastic_password }}"
+            basicAuthPassword: "$__env{ELASTIC_PASSWORD}"   # from SealedSecret grafana-es-credentials
           jsonData:
             esVersion: "8.0.0"
             timeField: "@timestamp"
@@ -372,31 +382,28 @@ grafana:
 # ALERTING
 # ===========================================================================
 alertmanager:
-  enabled: {{ 'true' if (triage_agent_enabled | default(false) | bool or not is_emulated) else 'false' }}
-{% if triage_agent_enabled | default(false) | bool %}
+  enabled: false
   config:
     route:
-      receiver: 'null'
-      group_wait: 15s
-      group_interval: 1m
-      repeat_interval: 10m
+      receiver: "null"
+      group_by: ["alertname", "namespace"]
       routes:
-        - receiver: 'triage-agent'
-          continue: true
+        - receiver: triage-agent
+          matchers: ['severity=~"warning|critical"']
+          continue: false
     receivers:
-      - name: 'null'
-      - name: 'triage-agent'
+      - name: "null"
+      - name: triage-agent
         webhook_configs:
-          - url: 'http://triage-agent.{{ triage_namespace }}.svc:8080/alert'
+          - url: http://triage-agent.triage.svc.cluster.local:8080/alert
             send_resolved: false
-{% endif %}
   alertmanagerSpec:
     replicas: 1
     storage:
       volumeClaimTemplate:
         spec:
           accessModes: ["ReadWriteOnce"]
-          storageClassName: "{{ storage_class }}"
+          storageClassName: "local-path"
           resources:
             requests:
               storage: 5Gi
@@ -473,7 +480,7 @@ prometheusOperator:
 # GKE and k3s both hide the control plane, so scraping these endpoints only
 # produces permanently-down targets and noisy alerts.
 kubeApiServer:
-  enabled: {{ 'true' if (triage_agent_enabled | default(false) | bool or not is_emulated) else 'false' }}
+  enabled: false
 kubeControllerManager:
   enabled: false
 kubeScheduler:
@@ -485,7 +492,7 @@ kubeProxy:
 kubelet:
   enabled: true
   serviceMonitor:
-    interval: "{{ prometheus_scrape_interval }}"
+    interval: "15s"
     cAdvisor: true
 
 # CRDs are installed by the chart on first run.

@@ -1,0 +1,136 @@
+name: GitOps CI
+
+on:
+  pull_request:
+    branches:
+      - main
+      - "feat/*"
+    paths:
+      - "gitops/**"
+      - "scripts/seal-secrets.sh"
+      - "ansible/**"
+      - ".yamllint"
+      - ".github/workflows/gitops-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned tool versions (bump deliberately).
+  YAMLLINT_VERSION: "1.35.1"
+
+jobs:
+  yamllint:
+    name: yamllint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install yamllint
+        run: pip install "yamllint==${YAMLLINT_VERSION}"
+
+      - name: Lint YAML (Helm templates are excluded, see .yamllint)
+        run: yamllint -c .yamllint gitops .github ansible/playbook.yml ansible/group_vars ansible/requirements.yml
+
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: ShellCheck scripts/seal-secrets.sh
+        run: shellcheck --severity=warning scripts/seal-secrets.sh
+
+  helm-and-kubeconform:
+    name: Helm Lint & Kubeconform
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        env: [local, gke]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4.2.0
+        with:
+          version: v3.16.3
+
+      - name: Install kubeconform
+        run: |
+          KUBECONFORM_VERSION="v0.6.7"
+          curl -sSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin kubeconform
+          kubeconform -v
+
+      - name: Helm lint (gitops/apps - ${{ matrix.env }})
+        run: |
+          helm lint gitops/apps --set env=${{ matrix.env }}
+
+      - name: Validate Argo CD Applications with kubeconform (${{ matrix.env }})
+        run: |
+          helm template observability-apps gitops/apps --set env=${{ matrix.env }} \
+            | kubeconform \
+                -schema-location default \
+                -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+                -strict \
+                -summary
+
+      - name: Validate root-app, hooks, and raw manifests with kubeconform
+        run: |
+          kubeconform \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            -strict \
+            -summary \
+            gitops/root-app.yaml \
+            gitops/hooks/ \
+            gitops/manifests/
+
+      - name: Add upstream Helm repositories
+        run: |
+          helm repo add elastic https://helm.elastic.co
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo update
+
+      - name: Render & validate upstream charts with values-${{ matrix.env }}.yaml
+        run: |
+          for chart in elasticsearch logstash filebeat; do
+            echo "Validating elastic/${chart} (${{ matrix.env }})..."
+            helm template "${chart}" "elastic/${chart}" \
+              --version 8.5.1 \
+              --namespace logging \
+              -f "gitops/values/${chart}/values-${{ matrix.env }}.yaml" \
+              | kubeconform -ignore-missing-schemas -skip CustomResourceDefinition -summary
+          done
+
+          echo "Validating prometheus-community/kube-prometheus-stack (${{ matrix.env }})..."
+          helm template kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+            --version 65.5.1 \
+            --namespace monitoring \
+            -f "gitops/values/kube-prometheus-stack/values-${{ matrix.env }}.yaml" \
+            | kubeconform -ignore-missing-schemas -skip CustomResourceDefinition -summary
+
+  trivy-config-scan:
+    name: Trivy Config Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Run Trivy config scan on gitops/
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: "config"
+          scan-ref: "gitops/"
+          format: "table"
+          exit-code: "1"
+          severity: "CRITICAL,HIGH"

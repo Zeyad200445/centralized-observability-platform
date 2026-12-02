@@ -1,0 +1,108 @@
+# ---------------------------------------------------------------------------
+# Argo CD PostSync Hook: in-cluster observability stack smoke test.
+#
+# Runs after an Application sync completes to verify that:
+#   1. Elasticsearch cluster health is green or yellow
+#   2. Kibana is reachable on :5601
+#   3. Prometheus is ready and has node-exporter, kube-state-metrics, and
+#      gcp-stackdriver-exporter scrape targets registered
+#
+# How to use:
+#   Option A (Automatic via Argo CD): include `gitops/hooks` as a source in an
+#   Argo CD Application (e.g. a dedicated smoke-test Application at sync-wave 6).
+#   Option B (Manual / ad-hoc):
+#     kubectl delete job gitops-smoke-test -n logging --ignore-not-found
+#     kubectl apply -f gitops/hooks/smoke-test-job.yaml
+#     kubectl -n logging logs -f job/gitops-smoke-test
+# ---------------------------------------------------------------------------
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gitops-smoke-test
+  namespace: logging
+  labels:
+    app.kubernetes.io/name: gitops-smoke-test
+    app.kubernetes.io/part-of: centralized-observability
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 180
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gitops-smoke-test
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: smoke-test
+          image: curlimages/curl:8.10.1
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          env:
+            - name: ES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: elasticsearch-master-credentials
+                  key: username
+            - name: ES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: elasticsearch-master-credentials
+                  key: password
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              echo "==> 1. Checking Elasticsearch health..."
+              ES_SCHEME="http"
+              if ! curl -fsS --max-time 5 -u "${ES_USER}:${ES_PASSWORD}" \
+                "http://elasticsearch-master.logging.svc:9200/_cluster/health" >/tmp/es.json 2>/dev/null; then
+                ES_SCHEME="https"
+                curl -fsSk --max-time 5 -u "${ES_USER}:${ES_PASSWORD}" \
+                  "https://elasticsearch-master.logging.svc:9200/_cluster/health" >/tmp/es.json
+              fi
+              grep -qE '"status":"(green|yellow)"' /tmp/es.json
+              echo "PASS: Elasticsearch (${ES_SCHEME}) is healthy"
+
+              echo "==> 2. Checking Kibana readiness..."
+              curl -fsS --max-time 5 -u "${ES_USER}:${ES_PASSWORD}" "http://kibana-kibana.logging.svc:5601/api/status" >/dev/null
+              echo "PASS: Kibana is responding"
+
+              echo "==> 3. Checking Prometheus readiness and targets..."
+              PROM="http://kube-prometheus-stack-prometheus.monitoring.svc:9090"
+              curl -fsS --max-time 5 "${PROM}/-/ready" >/dev/null
+              curl -fsS --max-time 10 "${PROM}/api/v1/targets?state=active" >/tmp/targets.json
+              for job in node-exporter kube-state-metrics gcp-stackdriver-exporter; do
+                grep -q "\"job\":\"[^\"]*${job}[^\"]*\"" /tmp/targets.json
+                echo "PASS: Prometheus scrape job '${job}' registered"
+              done
+              echo "All PostSync smoke checks passed."
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

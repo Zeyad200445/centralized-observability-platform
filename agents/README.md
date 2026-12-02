@@ -1,78 +1,101 @@
 # Layer E: Read-Only Alert-Triage Agent over MCP
 
-An optional, feature-flagged (`triage_agent_enabled: false` by default) SRE assistant built on top of the Centralized Observability Platform (Layers A-D). When a Prometheus alert fires, Alertmanager triggers a FastAPI service (`triage-agent`) that investigates the incident through three **read-only MCP servers** (Prometheus, Elasticsearch, Kubernetes) and produces a structured, evidence-backed `TriageNote` with suggested commands for a human operator.
+An autonomous, strictly **read-only** SRE alert-triage service deployed on top of the Centralized Observability Platform (Layers A–D) via **Argo CD GitOps** (sync wave 7, app `triage-agent`, enabled by `triageAgentEnabled: true` in `gitops/apps/values.yaml`). When a Prometheus alert fires (or is posted to `POST /alert`), the FastAPI service (`triage-agent`, port `8080`) investigates the incident through three isolated **read-only MCP servers** (Prometheus, Elasticsearch, Kubernetes) and produces a structured, evidence-backed `TriageNote` with suggested read-only `kubectl` commands for a human operator.
 
-> **Core Security Invariant:** The agent reads evidence and proposes actions; it **never** mutates the cluster or reads Kubernetes Secrets.
+> **Core Security Invariant:** The agent reads evidence and proposes actions; it **never** mutates the cluster and **never** reads Kubernetes Secrets or ConfigMaps.
+
+---
+
+## Current Status & Verified Baseline
+
+All phases (Phases 0–5 and the GitOps migration) are **Completed ✅** and verified end-to-end on the local `floci-gcp` + `k3s` cluster (`feat/gitops-argocd`):
+
+- **GitOps Deployment:** `triage-agent` Argo CD Application `Synced` + `Healthy` (4/4 pods `1/1 Running` in namespace `triage`).
+- **Smoke Test (`make smoke`):** **30 / 30 passed**, including Layer E deployment readiness, RBAC `kubectl auth can-i` assertions, `/healthz`, and `/metrics`.
+- **Fault-Injection Evaluation (`make triage-eval`):** **4 / 4 hit rate** across live faults (`CrashLoopBackOff`, `ImagePullBackOff`, `OOMKilled`, `ReadinessProbe`).
+
+For live demo / defense commands and expected outputs, see [`docs/DEMO_DEFENSE_RUNBOOK.md`](../docs/DEMO_DEFENSE_RUNBOOK.md#5-layer-e--ai-alert-triage-agent--mcp-servers).
+
+---
+
+## GitOps Deployment & Runtime Architecture
+
+| Component | Port | Image (`imagePullPolicy: IfNotPresent`) | ServiceAccount & Token | Secrets (`triage` ns, from SealedSecrets) |
+|---|---|---|---|---|
+| `prometheus-mcp` | `8001` | `obs-mcp-servers:local` | `prometheus-mcp` (`automountServiceAccountToken: false`) | none |
+| `elasticsearch-mcp` | `8002` | `obs-mcp-servers:local` | `elasticsearch-mcp` (`automountServiceAccountToken: false`) | `triage-es-credentials` (`username`, `password` for ES HTTP Basic Auth) |
+| `kubernetes-mcp` | `8003` | `obs-mcp-servers:local` | `kubernetes-mcp` (bound to `ClusterRole/obs-triage-reader`) | none |
+| `triage-agent` | `8080` | `obs-triage-agent:local` | `triage-agent` (`automountServiceAccountToken: false`) | `triage-llm-credentials` (`api_key` -> `TRIAGE_LLM_API_KEY`) |
+
+- **Manifests:** [`gitops/manifests/triage/`](../gitops/manifests/triage/) (`rbac-pvc.yaml`, `mcp-servers.yaml`, `triage-agent.yaml`, `runbooks-configmap.yaml`).
+- **Namespace & Secrets:** The `triage` namespace is created in wave 0 (`platform-base`) so `triage-es-credentials` and `triage-llm-credentials` (sealed by `scripts/seal-secrets.sh` into `gitops/secrets/<env>/`) decrypt before wave 7 syncs.
+- **Persistence:** Reports (`<fingerprint>.json` and `<fingerprint>.md`) are written to PVC `triage-reports-pvc` (1Gi) mounted at `/data/triage`.
+- **Alertmanager Webhook:** Configured in `gitops/values/kube-prometheus-stack/values-{local,gke}.yaml` to route `severity=~"warning|critical"` to `http://triage-agent.triage.svc.cluster.local:8080/alert`. (Alertmanager is disabled in `values-local.yaml` to save RAM, so local testing injects alerts directly via `POST /alert`.)
+
+### Read-Only Security Invariant
+1. **Least-Privilege RBAC (`gitops/manifests/triage/rbac-pvc.yaml`):** `ClusterRole/obs-triage-reader` grants only `get`, `list`, `watch` on `pods`, `pods/log`, `events`, `services`, `namespaces`, `deployments`, `replicasets`, `statefulsets`, `daemonsets`. **No `secrets`, no `configmaps`, no mutating verbs.**
+2. **Token Isolation:** Only `kubernetes-mcp` mounts a ServiceAccount token; `triage-agent`, `prometheus-mcp`, and `elasticsearch-mcp` set `automountServiceAccountToken: false`.
+3. **Code-Enforced Boundaries:** `kube-system` is blocked in MCP server code (`TRIAGE_ALLOWED_NAMESPACES`); query length, time windows, series count, and log bytes are hard-capped in Python.
+4. **Audit Without Leakage (`AuditHooks`):** `agents/triage-agent/app/agent.py` logs `tool_start` / `tool_end` JSON lines with tool name, `call_index`, `result_bytes`, and a 16-char `result_sha256` — never raw log bodies.
 
 ---
 
 ## Implementation Roadmap & Phases
 
 ### Phase 0 — Preparation, Model Selection & Branching (Completed ✅)
-1. **Isolated Feature Branch:** Created `feat/layer-e-triage-agent` from `main` to keep Layers A-D untouched.
-2. **LLM Selection & Verification:** Tested Google AI Studio's OpenAI-compatible endpoint (`https://generativelanguage.googleapis.com/v1beta/openai/`) and selected **`gemini-3.5-flash`** as the zero-cost default (avoiding local 7B-8B RAM contention on a 16 GB host running k3s + ELK + Prometheus + VProfile). Switching to Ollama or any other OpenAI-compatible provider requires only changing environment variables.
-3. **Cluster Baseline:** Verified `floci-gcp` + `rancher/k3s` and all pods across `logging`, `monitoring`, and `workload` (VProfile 5-tier stack) are `Running`.
-
----
+1. **LLM Selection & Verification:** Configured Google AI Studio's OpenAI-compatible endpoint (`https://generativelanguage.googleapis.com/v1beta/openai/`) with **`gemini-3.5-flash-lite`** as the default (avoiding local 7B–8B RAM contention on a 16 GB host running k3s + ELK + Prometheus). Switching to Ollama or any other OpenAI-compatible provider requires only changing `TRIAGE_LLM_BASE_URL` / `TRIAGE_LLM_MODEL`.
+2. **Cluster Baseline:** Verified `floci-gcp` + `rancher/k3s` and all pods across `logging`, `monitoring`, and `workload`.
 
 ### Phase 1 — Project Layout & Three Read-Only MCP Servers (Completed ✅)
-Separated data access from LLM reasoning by building three independent `FastMCP` servers with hard limits enforced in server code (not just prompts):
-
-1. **Workspace & Isolated Environment:** Created `agents/mcp-servers/`, `agents/triage-agent/app/`, `agents/eval/{faults,payloads}/`, and `agents/.venv`.
-2. **Prometheus MCP (`agents/mcp-servers/prometheus_mcp.py`, port `8001`):**
+Separated data access from LLM reasoning with three independent `FastMCP` servers enforcing hard limits in code:
+1. **Prometheus MCP (`agents/mcp-servers/prometheus_mcp.py`, port `8001`):**
    - Tools: `query`, `query_range`, `get_alerts`.
-   - Hard limits: max PromQL length (500 chars), max range (120 min), 15s HTTP timeout, max 25 series returned.
-3. **Elasticsearch MCP (`agents/mcp-servers/elasticsearch_mcp.py`, port `8002`):**
+   - Hard limits: max PromQL length `500` chars, max range `120` min, `15s` HTTP timeout, max `25` series.
+2. **Elasticsearch MCP (`agents/mcp-servers/elasticsearch_mcp.py`, port `8002`):**
    - Tool: `search_logs(namespace, pod?, level?, text?, minutes, size)`.
-   - Hard limits: index pinned to `logstash-k8s-*`, namespace allowlist (`TRIAGE_ALLOWED_NAMESPACES`, blocking `kube-system`), max 60 min window, max 50 hits, returns only parsed Grok fields (`raw_message`, `log_level`, `http_status`, `kubernetes.*`).
-4. **Kubernetes MCP (`agents/mcp-servers/kubernetes_mcp.py`, port `8003`):**
+   - Hard limits: index pinned to `logstash-k8s-*`, namespace allowlist (`workload,monitoring`), max `60` min window, max `50` hits, HTTP Basic Auth from `triage-es-credentials`.
+3. **Kubernetes MCP (`agents/mcp-servers/kubernetes_mcp.py`, port `8003`):**
    - Tools: `get_pod`, `describe_pod`, `list_events`, `get_pod_logs`, `get_workload_status`.
-   - Hard limits: read-only verbs only, no Secrets or ConfigMap data, log tail capped at 100 lines / 16 KB.
-5. **Verification (`test_mcp.py`):** Verified live queries against VProfile deployments, Prometheus series, Elasticsearch, and confirmed `kube-system` rejection.
+   - Hard limits: read-only verbs only, namespace allowlist (`workload,monitoring,logging`), log tail capped at `50` lines / `4096` bytes.
 
----
-
-### Phase 2 — Agent Loop, Runbooks & Guardrails (In Progress 🔄)
-Building the reasoning engine inside `agents/triage-agent/app/` using **OpenAI Agents SDK**:
-
+### Phase 2 — Agent Loop, Runbooks & Guardrails (Completed ✅)
+Implemented inside `agents/triage-agent/app/` using **OpenAI Agents SDK**:
 1. **Structured Schemas (`schemas.py`):** `AlertmanagerPayload`, `AlertItem`, `TriageNote` (`summary`, `evidence[]`, `likely_cause`, `confidence: low|medium|high`, `suggested_commands[]`), and `TriageRecord`.
-2. **System Prompt & Runbooks (`prompts.py`):**
-   - Prompt-injection guardrails treating all tool outputs and logs strictly as untrusted data.
-   - Five built-in runbooks matching the platform's existing `PrometheusRule` alerts (`WorkloadPodCrashLooping`, `LogstashNotIngesting`, `FilebeatDown`, `ElasticsearchClusterUnhealthy`, `GCPExporterDown`), with `ConfigMap` override support.
-3. **Agent Execution & Audit (`agent.py`):**
-   - Connects to all three MCP servers via `MCPServerStreamableHttp` using `gemini-3.5-flash`.
-   - Enforces `max_turns` budget (`TRIAGE_MAX_TOOL_CALLS=8`), per-run timeout (`90s`), and retry-once on malformed output.
-   - `AuditHooks` logs tool name, call index, result byte size, and SHA-256 hash to `stdout` without logging raw log bodies.
-4. **Local Verification (`test_agent.py`):** End-to-end agent test against a real cluster alert (`GCPExporterDown`).
+2. **System Prompt & Runbooks (`prompts.py`):** Prompt-injection guardrails treating tool outputs/logs as untrusted data; five runbooks matching the platform's `PrometheusRule` alerts (`WorkloadPodCrashLooping`, `LogstashNotIngesting`, `FilebeatDown`, `ElasticsearchClusterUnhealthy`, `GCPExporterDown`), mounted from `ConfigMap/triage-runbooks` at `/etc/triage-runbooks`.
+3. **Agent Execution & Audit (`agent.py`):** Connects to all 3 MCP servers via `MCPServerStreamableHttp`, enforces `TRIAGE_MAX_TOOL_CALLS=8` (`max_turns=10`) and `TRIAGE_RUN_TIMEOUT=120s`, injects Gemini 3.x `thought_signature` via an `httpx` request hook, retries once on malformed output, and logs `AuditHooks` SHA-256 summaries.
+
+### Phase 3 — FastAPI Service, Webhook Sink & Self-Metrics (Completed ✅)
+1. **FastAPI Service (`agents/triage-agent/app/main.py`, port `8080`):**
+   - `POST /alert`: accepts Alertmanager v4 webhooks, applies 10-minute per-fingerprint cooldown (`TRIAGE_COOLDOWN_MINUTES=10`), queues firing alerts sequentially via `asyncio.Queue`.
+   - `GET /triage/{fingerprint}`: returns the stored `TriageRecord` (from memory or `/data/triage/<fp>.json`).
+   - `GET /healthz`: probes all three MCP servers (`prometheus_mcp`, `elasticsearch_mcp`, `kubernetes_mcp`).
+   - `GET /metrics`: exposes `triage_runs_total{alertname,outcome}`, `triage_duration_seconds{alertname}`, and `triage_tool_calls_total{alertname}` (scraped via `ServiceMonitor/triage-agent`).
+2. **Containerization:** Non-root `Dockerfile`s for `obs-mcp-servers:local` and `obs-triage-agent:local`.
+
+### Phase 4 — GitOps Migration, SealedSecrets & Smoke Test Integration (Completed ✅)
+Migrated from legacy Ansible templates to full Argo CD GitOps:
+1. **Manifests:** `gitops/manifests/triage/` deployed by wave-7 Argo CD app `gitops/apps/templates/triage-agent.yaml`.
+2. **SealedSecrets:** `scripts/seal-secrets.sh` seals `triage-es-credentials` and `triage-llm-credentials` into `gitops/secrets/<env>/`, synced by wave-0 `platform-base`.
+3. **Makefile & Smoke Test:** `make triage-build` (build & `ctr` import into k3s), `make triage-deploy` (GitOps hard-refresh), `make triage-logs`, `make triage-eval`, and Section 7 of `scripts/smoke-test.sh`.
+
+### Phase 5 — Evaluation Harness & Live Fault Injection (Completed ✅ — 4/4 Verified)
+`agents/eval/run_eval.py` (`make triage-eval`) injects 4 live faults into namespace `workload`, triggers `POST /alert`, polls `GET /triage/{fingerprint}`, scores the returned `TriageNote` against expected root-cause keywords, and cleans up each fault pod:
+
+| # | Fault Manifest (`agents/eval/faults/`) | Scenario | Verified Result |
+|---|---|---|---|
+| 1 | `crashloop.yaml` | `CrashLoopBackOff` (DB connection refused on port 3306) | PASS |
+| 2 | `image-pull.yaml` | `ImagePullBackOff` (invalid registry / image) | PASS |
+| 3 | `oom.yaml` | `OOMKilled` (exceeds `32Mi` memory limit, exit code `137`) | PASS |
+| 4 | `bad-probe.yaml` | `ReadinessProbe` failure (unhealthy probe on port `9999`) | PASS |
 
 ---
 
-### Phase 3 — FastAPI Service, Webhook Sink & Self-Metrics (Upcoming ⏳)
-1. **FastAPI Service (`agents/triage-agent/app/main.py`):**
-   - `POST /alert`: validates Alertmanager v4 webhook payload, applies 10-minute per-fingerprint deduplication/cool-down, and runs triage sequentially via a queue.
-   - `GET /triage/{fingerprint}`: returns the stored `TriageRecord`.
-   - `GET /healthz`: reports service health and reachability of all three MCP servers.
-   - `GET /metrics`: exposes Prometheus metrics (`triage_runs_total{outcome}`, `triage_duration_seconds`, `triage_tool_calls_total{tool}`).
-2. **Persistence & Sink:** Saves JSON/Markdown triage notes to a PVC-backed directory and logs one-line JSON summaries to `stdout` for Filebeat ingestion.
-3. **Containerization:** Minimal non-root `Dockerfile`s for `triage-agent` and the three MCP servers.
+## Quick Usage
 
----
-
-### Phase 4 — Kubernetes, Ansible, Alertmanager & Smoke Test Integration (Upcoming ⏳)
-All changes gated behind `triage_agent_enabled: false` so Layers A-D remain unchanged when disabled:
-
-1. **`ansible/group_vars/all.yml`:** Add Layer E variables (`triage_agent_enabled`, `triage_namespace`, `triage_llm_base_url`, `triage_llm_model`, `vault_triage_llm_api_key`, budgets, allowlists).
-2. **`ansible/templates/monitoring-values.yml.j2`:** Enable Alertmanager locally when `triage_agent_enabled` is true; add webhook receiver (`http://triage-agent.triage.svc:8080/alert`) with `continue: true`.
-3. **New Jinja2 Templates:**
-   - `ansible/templates/triage-runbooks.yml.j2`: `ConfigMap` keyed by `alertname`.
-   - `ansible/templates/triage-agent.yml.j2`: `triage` namespace, `ResourceQuota`, 4 Deployments, 4 Services, 4 isolated ServiceAccounts, read-only `ClusterRole/obs-triage-reader` (no Secrets access), egress-restricted `NetworkPolicy`, `ServiceMonitor`, and results PVC.
-4. **`ansible/playbook.yml`:** Add `triage` task group (guarded by `when: triage_agent_enabled`) to create secrets (`no_log: true`), Elasticsearch `triage_reader` role/user, and apply templates.
-5. **`Makefile` & `scripts/smoke-test.sh`:** Add `triage-build`, `triage-deploy`, `triage-eval`, `triage-logs` targets, and append smoke test group 7 (`7a`–`7f`, including `kubectl auth can-i` RBAC assertions and namespace scope checks).
-
----
-
-### Phase 5 — Evaluation Harness & Fault Injection (Upcoming ⏳)
-Measure diagnosis accuracy empirically instead of assuming it:
-
-1. **Fault Library (`agents/eval/faults/` & `payloads/`):** Six deterministic faults (CrashLoop non-zero exit, bad readiness probe, OOMKilled, `ImagePullBackOff`, unavailable DB dependency, `vproweb` 5xx spike).
-2. **Runner (`agents/eval/run_eval.py`):** Injects each fault, waits for observability signals, triggers `POST /alert`, scores `likely_cause` and `evidence` against ground truth, cleans up, and reports the hit rate (`X of Y`).
+```bash
+export KUBECONFIG=$PWD/.floci/kubeconfig
+make triage-build     # Build obs-mcp-servers:local & obs-triage-agent:local and import into k3s
+make triage-deploy    # Hard-refresh Argo CD root + triage-agent apps and list triage pods
+make triage-logs      # Tail JSON AuditHooks + triage_complete logs
+make triage-eval      # Run 4/4 fault-injection eval (requires agents/.venv with httpx)
+```

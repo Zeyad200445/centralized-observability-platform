@@ -1,0 +1,153 @@
+# Three MCP servers (prometheus / elasticsearch / kubernetes). Images published to GHCR by CI (`make triage-build` remains as local dev fallback).
+---
+# 1. Prometheus MCP Server
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus-mcp
+  namespace: triage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus-mcp
+  template:
+    metadata:
+      labels:
+        app: prometheus-mcp
+    spec:
+      serviceAccountName: prometheus-mcp
+      automountServiceAccountToken: false
+      containers:
+        - name: prometheus-mcp
+          image: "ghcr.io/zeyad200445/obs-mcp-servers:latest"
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "prometheus_mcp.py"]
+          ports:
+            - containerPort: 8001
+          env:
+            - name: MCP_PORT
+              value: "8001"
+            - name: PROMETHEUS_URL
+              value: "http://kube-prometheus-stack-prometheus.monitoring.svc:9090"
+          resources:
+            requests: { cpu: "50m", memory: "128Mi" }
+            limits:   { cpu: "250m", memory: "256Mi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-mcp
+  namespace: triage
+spec:
+  selector:
+    app: prometheus-mcp
+  ports:
+    - name: http
+      port: 8001
+      targetPort: 8001
+---
+# 2. Elasticsearch MCP Server
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: elasticsearch-mcp
+  namespace: triage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: elasticsearch-mcp
+  template:
+    metadata:
+      labels:
+        app: elasticsearch-mcp
+    spec:
+      serviceAccountName: elasticsearch-mcp
+      automountServiceAccountToken: false
+      containers:
+        - name: elasticsearch-mcp
+          image: "ghcr.io/zeyad200445/obs-mcp-servers:latest"
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "elasticsearch_mcp.py"]
+          ports:
+            - containerPort: 8002
+          env:
+            - name: MCP_PORT
+              value: "8002"
+            - name: ELASTICSEARCH_URL
+              value: "http://elasticsearch-master.logging.svc:9200"
+            - name: TRIAGE_ALLOWED_NAMESPACES
+              value: "workload,monitoring"
+            - name: ELASTICSEARCH_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: triage-es-credentials
+                  key: username
+            - name: ELASTICSEARCH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: triage-es-credentials
+                  key: password
+          resources:
+            requests: { cpu: "50m", memory: "128Mi" }
+            limits:   { cpu: "250m", memory: "256Mi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch-mcp
+  namespace: triage
+spec:
+  selector:
+    app: elasticsearch-mcp
+  ports:
+    - name: http
+      port: 8002
+      targetPort: 8002
+---
+# 3. Kubernetes MCP Server (only pod with K8s API read-only SA token)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubernetes-mcp
+  namespace: triage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubernetes-mcp
+  template:
+    metadata:
+      labels:
+        app: kubernetes-mcp
+    spec:
+      serviceAccountName: kubernetes-mcp
+      containers:
+        - name: kubernetes-mcp
+          image: "ghcr.io/zeyad200445/obs-mcp-servers:latest"
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "kubernetes_mcp.py"]
+          ports:
+            - containerPort: 8003
+          env:
+            - name: MCP_PORT
+              value: "8003"
+            - name: TRIAGE_ALLOWED_NAMESPACES
+              value: "workload,monitoring,logging"
+          resources:
+            requests: { cpu: "50m", memory: "128Mi" }
+            limits:   { cpu: "250m", memory: "256Mi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubernetes-mcp
+  namespace: triage
+spec:
+  selector:
+    app: kubernetes-mcp
+  ports:
+    - name: http
+      port: 8003
+      targetPort: 8003

@@ -1,0 +1,23 @@
+# Sync wave 0: namespaces, quota, ServiceAccounts, RBAC and SealedSecrets.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: platform-base
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  sources:
+    - repoURL: {{ .Values.repoURL }}
+      targetRevision: {{ .Values.targetRevision }}
+      path: gitops/manifests/platform-base/{{ .Values.env }}
+    - repoURL: {{ .Values.repoURL }}
+      targetRevision: {{ .Values.targetRevision }}
+      path: gitops/secrets/{{ .Values.env }}   # SealedSecrets from scripts/seal-secrets.sh
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: logging
+  {{- include "obs.syncPolicy" . | nindent 2 }}

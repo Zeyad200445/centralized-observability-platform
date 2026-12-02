@@ -1,0 +1,22 @@
+# Sync wave 6: the PostSync smoke-test hook (gitops/hooks) runs after the whole
+# stack is synced and fails this app if Elasticsearch, Kibana or Prometheus
+# are unhealthy.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: smoke-test
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "6"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: {{ .Values.repoURL }}
+    targetRevision: {{ .Values.targetRevision }}
+    path: gitops/hooks
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: logging
+  {{- include "obs.syncPolicy" . | nindent 2 }}

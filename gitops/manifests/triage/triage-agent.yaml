@@ -1,0 +1,113 @@
+# Triage agent Deployment + Service (:8080, POST /alert) + ServiceMonitor.
+---
+# 4. Triage Agent (FastAPI + OpenAI Agents SDK)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: triage-agent
+  namespace: triage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: triage-agent
+  template:
+    metadata:
+      labels:
+        app: triage-agent
+    spec:
+      serviceAccountName: triage-agent
+      automountServiceAccountToken: false
+      containers:
+        - name: triage-agent
+          image: "ghcr.io/zeyad200445/obs-triage-agent:latest"
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: TRIAGE_LLM_BASE_URL
+              value: "https://generativelanguage.googleapis.com/v1beta/openai/"
+            - name: TRIAGE_LLM_MODEL
+              value: "gemini-3.5-flash-lite"
+            - name: TRIAGE_LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: triage-llm-credentials
+                  key: api_key
+            - name: PROMETHEUS_MCP_URL
+              value: "http://prometheus-mcp.triage.svc:8001/mcp"
+            - name: ELASTICSEARCH_MCP_URL
+              value: "http://elasticsearch-mcp.triage.svc:8002/mcp"
+            - name: KUBERNETES_MCP_URL
+              value: "http://kubernetes-mcp.triage.svc:8003/mcp"
+            - name: TRIAGE_MAX_TOOL_CALLS
+              value: "8"
+            - name: TRIAGE_COOLDOWN_MINUTES
+              value: "10"
+            - name: TRIAGE_RUNBOOKS_DIR
+              value: "/etc/triage-runbooks"
+            - name: TRIAGE_OUTPUT_DIR
+              value: "/data/triage"
+          volumeMounts:
+            - name: runbooks
+              mountPath: /etc/triage-runbooks
+              readOnly: true
+            - name: reports
+              mountPath: /data/triage
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests: { cpu: "100m", memory: "256Mi" }
+            limits:   { cpu: "500m", memory: "512Mi" }
+      volumes:
+        - name: runbooks
+          configMap:
+            name: triage-runbooks
+        - name: reports
+          persistentVolumeClaim:
+            claimName: triage-reports-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: triage-agent
+  namespace: triage
+  labels:
+    app: triage-agent
+spec:
+  selector:
+    app: triage-agent
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: triage-agent
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames:
+      - triage
+  selector:
+    matchLabels:
+      app: triage-agent
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
