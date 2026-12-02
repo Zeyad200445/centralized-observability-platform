@@ -1,0 +1,128 @@
+name: Build & Publish Triage Images
+
+on:
+  push:
+    branches:
+      - main
+      - feat/gitops-argocd
+    paths:
+      - "agents/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+  security-events: write
+
+concurrency:
+  group: triage-images-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  MCP_IMAGE: ghcr.io/zeyad200445/obs-mcp-servers
+  AGENT_IMAGE: ghcr.io/zeyad200445/obs-triage-agent
+
+jobs:
+  build-scan-publish:
+    name: Build, Scan & Update GitOps Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Compute immutable image tag
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "IMAGE_TAG=sha-${SHORT_SHA}" >> "${GITHUB_ENV}"
+          echo "Computed tag: sha-${SHORT_SHA}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.7.1
+
+      - name: Build obs-mcp-servers (linux/amd64)
+        uses: docker/build-push-action@v6.10.0
+        with:
+          context: agents/mcp-servers
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: |
+            ${{ env.MCP_IMAGE }}:${{ env.IMAGE_TAG }}
+            ${{ env.MCP_IMAGE }}:latest
+          cache-from: type=gha,scope=obs-mcp-servers
+          cache-to: type=gha,mode=max,scope=obs-mcp-servers
+
+      - name: Build obs-triage-agent (linux/amd64)
+        uses: docker/build-push-action@v6.10.0
+        with:
+          context: agents/triage-agent
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: |
+            ${{ env.AGENT_IMAGE }}:${{ env.IMAGE_TAG }}
+            ${{ env.AGENT_IMAGE }}:latest
+          cache-from: type=gha,scope=obs-triage-agent
+          cache-to: type=gha,mode=max,scope=obs-triage-agent
+
+      - name: Scan obs-mcp-servers with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: "image"
+          image-ref: "${{ env.MCP_IMAGE }}:${{ env.IMAGE_TAG }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL"
+
+      - name: Scan obs-triage-agent with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: "image"
+          image-ref: "${{ env.AGENT_IMAGE }}:${{ env.IMAGE_TAG }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3.3.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push scanned images to GHCR
+        run: |
+          docker push "${MCP_IMAGE}:${IMAGE_TAG}"
+          docker push "${MCP_IMAGE}:latest"
+          docker push "${AGENT_IMAGE}:${IMAGE_TAG}"
+          docker push "${AGENT_IMAGE}:latest"
+
+      - name: Update GitOps triage manifests with immutable tags
+        run: |
+          sed -i -E \
+            -e "s|(image: \")(ghcr\.io/zeyad200445/)?obs-mcp-servers:[^\"]+(\")|\1${MCP_IMAGE}:${IMAGE_TAG}\3|g" \
+            -e "s|imagePullPolicy: Never|imagePullPolicy: IfNotPresent|g" \
+            gitops/manifests/triage/mcp-servers.yaml
+
+          sed -i -E \
+            -e "s|(image: \")(ghcr\.io/zeyad200445/)?obs-triage-agent:[^\"]+(\")|\1${AGENT_IMAGE}:${IMAGE_TAG}\3|g" \
+            -e "s|imagePullPolicy: Never|imagePullPolicy: IfNotPresent|g" \
+            gitops/manifests/triage/triage-agent.yaml
+
+          git diff gitops/manifests/triage/
+
+      - name: Commit and push updated GitOps manifests
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add gitops/manifests/triage/mcp-servers.yaml gitops/manifests/triage/triage-agent.yaml
+          if git diff --cached --quiet; then
+            echo "No manifest changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(gitops): bump triage images to ${IMAGE_TAG} [skip ci]"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

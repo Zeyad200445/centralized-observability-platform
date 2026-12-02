@@ -20,7 +20,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: triage-agent
-          image: "obs-triage-agent:local"
+          image: "ghcr.io/zeyad200445/obs-triage-agent:latest"
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

@@ -1,4 +1,4 @@
-# Three MCP servers (prometheus / elasticsearch / kubernetes). Local images imported by `make triage-build`.
+# Three MCP servers (prometheus / elasticsearch / kubernetes). Images published to GHCR by CI (`make triage-build` remains as local dev fallback).
 ---
 # 1. Prometheus MCP Server
 apiVersion: apps/v1
@@ -20,7 +20,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: prometheus-mcp
-          image: "obs-mcp-servers:local"
+          image: "ghcr.io/zeyad200445/obs-mcp-servers:latest"
           imagePullPolicy: IfNotPresent
           command: ["python3", "prometheus_mcp.py"]
           ports:
@@ -67,7 +67,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: elasticsearch-mcp
-          image: "obs-mcp-servers:local"
+          image: "ghcr.io/zeyad200445/obs-mcp-servers:latest"
           imagePullPolicy: IfNotPresent
           command: ["python3", "elasticsearch_mcp.py"]
           ports:
@@ -125,7 +125,7 @@ spec:
       serviceAccountName: kubernetes-mcp
       containers:
         - name: kubernetes-mcp
-          image: "obs-mcp-servers:local"
+          image: "ghcr.io/zeyad200445/obs-mcp-servers:latest"
           imagePullPolicy: IfNotPresent
           command: ["python3", "kubernetes_mcp.py"]
           ports:
