@@ -37,14 +37,30 @@ alerts investigated by a strictly read-only AI triage agent. No application code
 
 ## Architecture & Live Proof
 
+### Two Execution Modes
+
+This repository supports two first-class execution modes using the **exact same** Terraform modules, Ansible bootstrap, SealedSecrets workflow, and Argo CD GitOps manifests:
+
+| Mode | Infrastructure | Cluster & Transport | Triage Images | Use Case |
+|---|---|---|---|---|
+| **1. Local Zero-Cost Emulation** | `terraform/environments/local` + `floci-gcp` | Docker-backed `rancher/k3s`, `env=local`, ES over `http://`, Alertmanager off | Pulled from **GHCR** (`:sha-<7>`) automatically (`make triage-build` is an optional local dev fallback) | Fast, zero-cost laptop development & defense demos |
+| **2. Live Cloud Deployment** | `terraform/environments/gcp` (real GCP) | Managed **GKE** + Workload Identity, `env=gke`, ES over `https://`, Alertmanager on | Pulled from **GHCR** (`:sha-<7>`) automatically by Argo CD | Production-style cloud verification on GCP |
+
 ```mermaid
 flowchart TB
+  subgraph CI["Container CI-to-GitOps Loop (.github/workflows/triage-images.yml)"]
+    CODE["Push to agents/**<br/>or workflow_dispatch"] --> BLD["Build linux/amd64<br/>obs-mcp-servers + obs-triage-agent"]
+    BLD --> TRV["Trivy CVE Scan<br/>fail on fixable CRITICAL"]
+    TRV --> GHCR["Push to GHCR<br/>:sha-7chars + :latest"]
+    GHCR --> BUMP["Auto-commit immutable tags<br/>gitops/manifests/triage/ [skip ci]"]
+  end
   subgraph A["Layer A: Infrastructure (Terraform)"]
     TF["terraform/environments/local or gcp<br/>VPC, IAM, GKE (floci k3s locally)"]
   end
   TF --> BOOT["make deploy: Ansible bootstrap<br/>Argo CD Core v2.13.3, Sealed Secrets v0.27.3,<br/>default AppProject, gitops/root-app.yaml"]
-  BOOT --> ROOT["Argo CD app: root (App-of-Apps)<br/>renders gitops/apps, 9 children, 10 apps total"]
-  ROOT --> W0["wave 0 platform-base<br/>namespaces, quotas, RBAC, SealedSecrets"]
+  BOOT --> ROOT["Argo CD app: root (App-of-Apps, targetRevision: main)<br/>renders gitops/apps, 9 children, 10 apps total"]
+  BUMP -. "GitOps sync" .-> W7
+  ROOT --> W0["wave 0 platform-base<br/>namespaces, quotas, RBAC, 7 SealedSecrets"]
   W0 --> W1["wave 1 elasticsearch"] --> W2["wave 2 logstash"] --> W3["wave 3 filebeat + kibana"]
   W3 --> W4["wave 4 kube-prometheus-stack"] --> W5["wave 5 gcp-exporter"] --> W6["wave 6 smoke-test (PostSync Job)"]
   W6 --> W7["wave 7 triage-agent (Layer E)"]
@@ -74,10 +90,21 @@ unchanged); the Mermaid chart above is authoritative for the delivery path.
 ### Authentication, RBAC & Workload Identity Flow
 ![GKE Observability Authentication and Permissions Flow](docs/images/auth-rbac-flow.png)
 
-### End-to-End Verification Screenshots
+### End-to-End Verification Screenshots (Local `floci-gcp` + `k3s`)
 | Automated Smoke Test (`smoke-test.sh`) | Kibana Discover (Parsed Logs) | Grafana Dashboards |
 | :---: | :---: | :---: |
 | ![Smoke Test](docs/images/smoke-test.png) | ![Kibana](docs/images/kibana-logs.png) | ![Grafana](docs/images/grafana-dashboard.png) |
+
+### Live GKE Verification Screenshots (Proposal 2)
+> Placeholders ready for live GCP / GKE captures under `docs/images/gke/`.
+
+| Grafana (Live GKE Metrics & Workload Identity) | Kibana Discover (Live GKE Parsed Logs) |
+| :---: | :---: |
+| *Pending capture: `docs/images/gke/grafana-gke.png`* | *Pending capture: `docs/images/gke/kibana-gke.png`* |
+
+| Argo CD Apps (`10/10 Synced + Healthy`) | Layer E Triage Agent (`TriageNote` & `4/4` Eval) |
+| :---: | :---: |
+| *Pending capture: `docs/images/gke/argocd-gke.png`* | *Pending capture: `docs/images/gke/triage-agent-gke.png`* |
 
 ---
 
@@ -96,10 +123,10 @@ unchanged); the Mermaid chart above is authoritative for the delivery path.
 | 4 | `kube-prometheus-stack` | chart 65.5.1 + `gitops/values/kube-prometheus-stack` | Prometheus, Grafana, node-exporter, kube-state-metrics, alert rules |
 | 5 | `gcp-exporter` | `gitops/manifests/gcp-exporter/<env>` | Stackdriver exporter (+ NetworkPolicy) |
 | 6 | `smoke-test` | `gitops/hooks` | PostSync Job `gitops-smoke-test` (ES, Kibana, Prometheus checks) |
-| 7 | `triage-agent` | `gitops/manifests/triage` | Layer E: 3 MCP servers + triage agent |
+| 7 | `triage-agent` | `gitops/manifests/triage` | Layer E: 3 MCP servers + triage agent (GHCR `:sha-<7>`) |
 
 All apps use `syncPolicy.automated` with `prune: true`, `selfHeal: true`, `CreateNamespace`, `ServerSideApply`, and track
-`targetRevision` (currently branch `feat/gitops-argocd`; set to `main` after merge).
+`targetRevision: main`.
 
 ### Component summary (namespaces, services, ports, auth)
 
@@ -116,8 +143,8 @@ All apps use `syncPolicy.automated` with `prune: true`, `selfHeal: true`, `Creat
 | `monitoring` | node-exporter / kube-state-metrics / `gcp-stackdriver-exporter` | 9100 / 8080 / 9255 | Workload Identity (GKE) | Exporter scrapes every 5 min (cost) |
 | `monitoring` | Alertmanager | 9093 | none | **Enabled only in `values-gke.yaml`**; routes `warning\|critical` to the triage webhook |
 | `workload` | `nginx-demo` (+ `nginx-exporter` :9113) | 80 | none | Test workload; `workloads/vprofile.yaml` is an alternative |
-| `triage` | `prometheus-mcp` / `elasticsearch-mcp` / `kubernetes-mcp` | 8001 / 8002 / 8003 | `triage-es-credentials` (ES Basic Auth) for `elasticsearch-mcp` | Image `obs-mcp-servers:local` |
-| `triage` | `triage-agent` | **8080** | `triage-llm-credentials` (`api_key` -> `TRIAGE_LLM_API_KEY`, Gemini) | Image `obs-triage-agent:local`; PVC `triage-reports-pvc` at `/data/triage` |
+| `triage` | `prometheus-mcp` / `elasticsearch-mcp` / `kubernetes-mcp` | 8001 / 8002 / 8003 | `triage-es-credentials` (ES Basic Auth) for `elasticsearch-mcp` | `ghcr.io/zeyad200445/obs-mcp-servers:sha-<7>` |
+| `triage` | `triage-agent` | **8080** | `triage-llm-credentials` (`api_key` -> `TRIAGE_LLM_API_KEY`, Gemini) | `ghcr.io/zeyad200445/obs-triage-agent:sha-<7>`; PVC `triage-reports-pvc` at `/data/triage` |
 
 SealedSecrets (7, all in `gitops/secrets/<env>/`): `elasticsearch-master-credentials`, `kibana-credentials`,
 `logstash-es-credentials` (ns `logging`); `grafana-admin-credentials`, `grafana-es-credentials` (ns `monitoring`);
@@ -338,16 +365,19 @@ Starts `nginx-demo` (2 replicas, with a Prometheus exporter sidecar), a
 `load-generator` producing a steady 200/404/500 mix, and an `app-logger`
 emitting levelled application logs including a multi-line stack trace.
 
-### 3.6b Deploy Layer E (triage agent)
+### 3.6b Verify Layer E (triage agent)
 
-The triage images are built locally and imported into k3s; Argo CD (wave 7, app `triage-agent`) deploys them.
-Seal with `GEMINI_API_KEY` exported so `triage-llm-credentials` exists.
+Argo CD (wave 7, app `triage-agent`) automatically pulls the CI-published immutable GHCR images
+(`ghcr.io/zeyad200445/obs-mcp-servers:sha-<7>` and `ghcr.io/zeyad200445/obs-triage-agent:sha-<7>`) on both
+local `k3s` and real `GKE` — no local `docker build` or `ctr import` is required. Seal with `GEMINI_API_KEY`
+exported so `triage-llm-credentials` exists.
 
 ```bash
-make triage-build        # docker build obs-mcp-servers:local + obs-triage-agent:local, import into k3s (ctr)
 make triage-deploy       # hard-refresh root + triage-agent (GitOps), then list pods in ns triage
 make triage-eval         # 4 live fault injections; needs agents/.venv (see agents/README.md)
 make triage-logs         # tail the audit log
+# Optional local dev fallback (only if iterating on agents/ offline without pushing to CI):
+# make triage-build      # builds obs-mcp-servers:local + obs-triage-agent:local & imports into k3s
 ```
 
 ### 3.7 Full bring-up in one command
@@ -357,8 +387,8 @@ make all
 ```
 
 Runs `gitops-secrets-check -> up -> local-apply -> kubeconfig -> deploy -> gitops-wait -> workload -> smoke`.
-It does not build the triage images (`make triage-build`) and `gitops-wait` expects 10 apps (`GITOPS_APPS`), so run
-`make triage-build` before or soon after, or the `triage-agent` app stays degraded until the images exist.
+Because Layer E images are pulled from GHCR, all 10 Argo CD apps (`GITOPS_APPS=10`) converge automatically
+without manual image builds.
 SealedSecrets must already be committed for the target environment (`gitops-secrets-check` fails fast with instructions otherwise), because Argo CD cannot bring up Elasticsearch without them.
 
 ---
@@ -371,7 +401,7 @@ SealedSecrets must already be committed for the target environment (`gitops-secr
 make smoke
 ```
 
-Verified baseline: **30 passed, 0 failed** (see [section 12](#12-verified-baseline--local-vs-gke-differences)).
+Verified baseline: **39 passed, 0 failed** (see [section 12](#12-verified-baseline--local-vs-gke-differences)).
 `scripts/smoke-test.sh` checks the emulator health endpoint and the socket
 mount, that nodes are `Ready`, that every pod in `logging`, `monitoring` and
 `workload` is `Running` with all containers ready, drives real HTTP 200 and
@@ -621,7 +651,9 @@ centralized-observability-platform/
 │   └── hooks/smoke-test-job.yaml  PostSync smoke test
 ├── agents/                        Layer E source: mcp-servers/, triage-agent/, eval/ (see agents/README.md)
 ├── docs/                          DEMO_DEFENSE_RUNBOOK.md, images/
-├── .github/workflows/gitops-ci.yml  yamllint, shellcheck, helm lint, kubeconform, Trivy
+├── .github/workflows/
+│   ├── gitops-ci.yml              yamllint, shellcheck, helm lint, kubeconform, Trivy config scan
+│   └── triage-images.yml          build linux/amd64, Trivy CVE gate, push GHCR, auto-bump GitOps tags
 └── workloads/
     ├── test-app.yaml              nginx + exporter sidecar + load gen + logger
     └── vprofile.yaml              5-tier VProfile workload (feat/vprofile-k8s-observability)
@@ -756,7 +788,7 @@ safe suggested `kubectl` commands). It never mutates the cluster and never reads
 - **Webhook & queue (`POST /alert`, port 8080):** `firing` alerts are de-duplicated per `fingerprint`
   (`TRIAGE_COOLDOWN_MINUTES=10`) and processed sequentially through an `asyncio.Queue`. `GET /triage/{fingerprint}`
   returns the stored report, `GET /healthz` probes the 3 MCP servers, `GET /metrics` exposes Prometheus counters.
-- **3 read-only MCP servers** (one image `obs-mcp-servers:local`, three Deployments):
+- **3 read-only MCP servers** (shared GHCR image `ghcr.io/zeyad200445/obs-mcp-servers:sha-<7>`, three Deployments):
   - `prometheus-mcp` (`:8001`): `query`, `query_range`, `get_alerts` (query <= 500 chars, range <= 120 min, <= 25 series).
   - `elasticsearch-mcp` (`:8002`): `search_logs`, pinned to `logstash-k8s-*`, namespaces limited to `workload,monitoring`
     (`TRIAGE_ALLOWED_NAMESPACES`), <= 60 min, <= 50 hits. Authenticates with HTTP Basic Auth from `triage-es-credentials`.
@@ -782,21 +814,24 @@ safe suggested `kubectl` commands). It never mutates the cluster and never reads
 - `make smoke` (section 4.1) asserts: all 4 deployments ready, `kubernetes-mcp` can get pods, cannot get secrets, cannot delete pods,
   `/healthz` ok, `/metrics` has `triage_runs_total`.
 
-### 10.3 Build, deploy & evaluate
+### 10.3 Deploy & evaluate
+
+Images are built, Trivy-scanned, published to GHCR (`ghcr.io/zeyad200445/obs-{mcp-servers,triage-agent}:sha-<7>`),
+and pinned in `gitops/manifests/triage/` automatically by `.github/workflows/triage-images.yml`.
 
 ```bash
 export KUBECONFIG=$PWD/.floci/kubeconfig
-# 1. images (local only; manifests use imagePullPolicy: IfNotPresent)
-make triage-build
-# 2. secrets: seal with the LLM key, commit, push (Argo CD decrypts into ns triage)
+# 1. secrets: seal with the LLM key, commit, push (Argo CD decrypts into ns triage)
 ELASTIC_PASSWORD=... GRAFANA_ADMIN_PASSWORD=... KIBANA_ENCRYPTION_KEY=<existing> GEMINI_API_KEY=... make seal
 git add gitops/secrets && git commit -m "chore(secrets): seal" && git push
-# 3. deploy through GitOps
+# 2. sync through GitOps (pulls immutable GHCR images automatically on k3s & GKE)
 make triage-deploy          # refreshes root + triage-agent; expect 4 pods 1/1 Running in ns triage
 make gitops-wait            # 10 apps Synced + Healthy
-# 4. evaluate
+# 3. evaluate
 make triage-logs            # audit log (tool_start / tool_end / triage_complete)
 make triage-eval            # 4 fault injections; expect "Evaluation Hit Rate: 4 / 4"
+# Optional local-only fallback when testing uncommitted changes under agents/:
+# make triage-build
 ```
 
 `make triage-eval` needs the eval virtualenv `agents/.venv` (`pip install -r agents/triage-agent/requirements.txt httpx`).
@@ -833,9 +868,13 @@ The script pipes plaintext straight into `kubeseal` (never to disk) and writes s
 `gitops/secrets/<env>/`. Back up the controller key; losing it (or recreating the cluster) makes every
 SealedSecret undecryptable and requires re-sealing. `gitops/secrets/**/*.plain*` and `*.key` are git-ignored as guards.
 
-**CI** (`.github/workflows/gitops-ci.yml`, on pull requests touching `gitops/`, `ansible/` or the seal script): `yamllint`,
-`shellcheck` on `scripts/seal-secrets.sh`, `helm lint` plus `helm template | kubeconform` for both environments, and a Trivy
-config scan of `gitops/`. Tool and action versions are pinned.
+**CI & Container CI-to-GitOps Pipeline:**
+- **GitOps Validation (`.github/workflows/gitops-ci.yml`):** runs on PRs touching `gitops/`, `ansible/`, or `scripts/seal-secrets.sh` — `yamllint`, `shellcheck`, `helm lint` + `helm template | kubeconform` for both `local` and `gke`, and a Trivy config scan of `gitops/`.
+- **Container CI-to-GitOps (`.github/workflows/triage-images.yml`):** triggers on pushes to `main` / `feat/gitops-argocd` touching `agents/**` (and `workflow_dispatch`):
+  1. Builds `obs-mcp-servers` and `obs-triage-agent` (`linux/amd64`) locally in the runner (`load: true`).
+  2. Scans both built images with **Trivy**, failing the pipeline on any fixable `CRITICAL` CVE (`ignore-unfixed: true`).
+  3. Logs into **GHCR** (`ghcr.io`) via `GITHUB_TOKEN` and pushes immutable `:sha-<7chars>` and `:latest` tags (`ghcr.io/zeyad200445/obs-mcp-servers`, `ghcr.io/zeyad200445/obs-triage-agent`).
+  4. Automatically updates `gitops/manifests/triage/{mcp-servers,triage-agent}.yaml` to the new `:sha-<7chars>` tags (with `imagePullPolicy: IfNotPresent`) and commits back to the branch with `[skip ci]`, closing the loop for Argo CD to roll out.
 
 **Day-2 targets:** `make gitops-status`, `make gitops-sync` (hard refresh), `make gitops-wait` (needs 10 apps Synced + Healthy).
 The PostSync smoke test is the wave-6 `smoke-test` app; `./scripts/smoke-test.sh` (`make smoke`) is the full end-to-end check
@@ -845,17 +884,18 @@ with traffic generation. Layer E is fully GitOps-managed; the legacy `ansible/te
 
 ## 12. Verified baseline & local-vs-GKE differences
 
-**Verified on the local floci-gcp + k3s cluster (branch `feat/gitops-argocd`):**
+**Verified on the local `floci-gcp` + `k3s` cluster (`main`):**
 
 | Check | Result |
 |---|---|
-| `make gitops-wait` | 10 / 10 Argo CD apps `Synced` + `Healthy` |
-| `make smoke` | **30 passed, 0 failed** |
+| `make gitops-wait` | **10 / 10** Argo CD apps `Synced` + `Healthy` |
+| `make smoke` | **39 passed, 0 failed** |
 | Argo CD self-heal | scaling `logstash` to 0 is reverted to 1/1 automatically |
+| Container CI-to-GitOps | `triage-images.yml` built, Trivy-scanned, pushed GHCR `:sha-<7>`, and auto-bumped `gitops/manifests/triage/` |
 | `make triage-eval` | **4 / 4** (CrashLoopBackOff, ImagePullBackOff, OOMKilled, ReadinessProbe) |
 | Read-only RBAC | `kubernetes-mcp` can get/list pods; no secrets/configmaps; no delete/patch |
 
-GKE has **not** been exercised by these tests (no real GCP project was used).
+Live GKE verification is tracked in Proposal 2 (see the [Live GKE Verification Screenshots](#live-gke-verification-screenshots-proposal-2) section).
 
 | Topic | Local (`values-local.yaml`, k3s) | GKE (`values-gke.yaml`) |
 |---|---|---|
@@ -865,7 +905,7 @@ GKE has **not** been exercised by these tests (no real GCP project was used).
 | Project ID | `obs-local` | replace once with `sed` (section 5.6) |
 | Workload Identity | n/a (emulator) | on the exporter service account |
 | `platform-base` quotas | small | larger (`manifests/platform-base/gke`) |
-| Triage manifests | `http://elasticsearch-master.logging.svc:9200`, local images | **same manifests, not yet env-split**: need an `https://` ES URL and a registry image before use on GKE |
+| Triage images & manifests | GHCR immutable `:sha-<7>` (`http://elasticsearch-master.logging.svc:9200`) | Same GHCR immutable `:sha-<7>` images; update `ELASTICSEARCH_URL` to `https://` for TLS on GKE |
 
-Known caveats: `make triage-build` is local-only (imports into k3s); `make all` does not build triage images; resealing without
-`KIBANA_ENCRYPTION_KEY` rotates it.
+Known caveats: `make triage-build` is an optional local-only dev fallback (not required when pulling from GHCR);
+resealing without supplying the previous `KIBANA_ENCRYPTION_KEY` rotates it.

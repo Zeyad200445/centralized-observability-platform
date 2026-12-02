@@ -139,7 +139,7 @@ kubectl -n kube-system logs deploy/sealed-secrets-controller --tail=10
 kubectl -n argocd get application root -o jsonpath='{.spec.source.path}{"\n"}'
 make gitops-status
 ```
-3. **Under the hood:** `root` renders the Helm chart in `gitops/apps`; each template is a child `Application` with a `sync-wave` annotation. Waves: **0** `platform-base` (namespaces, quotas, RBAC, SealedSecrets) → **1** `elasticsearch` → **2** `logstash` → **3** `filebeat`, `kibana` → **4** `kube-prometheus-stack` (also installs ServiceMonitor CRDs) → **5** `gcp-exporter` → **6** `smoke-test` (PostSync Job) → **7** `triage-agent`. Policy: `automated {prune, selfHeal}`, `CreateNamespace`, `ServerSideApply`, retry. `targetRevision` is the branch `feat/gitops-argocd`.
+3. **Under the hood:** `root` renders the Helm chart in `gitops/apps`; each template is a child `Application` with a `sync-wave` annotation. Waves: **0** `platform-base` (namespaces, quotas, RBAC, SealedSecrets) → **1** `elasticsearch` → **2** `logstash` → **3** `filebeat`, `kibana` → **4** `kube-prometheus-stack` (also installs ServiceMonitor CRDs) → **5** `gcp-exporter` → **6** `smoke-test` (PostSync Job) → **7** `triage-agent`. Policy: `automated {prune, selfHeal}`, `CreateNamespace`, `ServerSideApply`, retry. `targetRevision` is `main`.
 4. **Expected:** `gitops/apps` and a table with 10 rows (root + 9 children) in columns `NAME WAVE SYNC HEALTH`, with waves 0–7 shown (`root` has no wave).
 
 ### 2.5 `make gitops-wait`: whole platform converged
@@ -181,7 +181,7 @@ kubectl -n workload get pods
 3. **Under the hood:** applies `workloads/test-app.yaml` (namespace `workload`, `nginx-config`, Deployment `nginx-demo` with an `nginx-exporter` sidecar). The pod carries `prometheus.io/scrape|port 9113|path` annotations, which the `kubernetes-pods-annotated` scrape job picks up, so monitoring needs no per-app config.
 4. **Expected:** `deployment "nginx-demo" successfully rolled out`; pods `2/2 Running` (nginx + exporter).
 
-### 3.2 `make smoke`: the 30 checks
+### 3.2 `make smoke`: the 39 checks
 1. **Proves:** *"How do you test the whole platform end to end?"*
 2. **Command:**
 ```bash
@@ -197,7 +197,7 @@ make smoke       # = KUBECONFIG=... scripts/smoke-test.sh
    7. **Layer E**: deployments `prometheus-mcp elasticsearch-mcp kubernetes-mcp triage-agent` ready; 3 RBAC assertions; `/healthz` ok; `/metrics` has `triage_runs_total`.
 4. **Expected:** `PASS` lines throughout and a final box:
 ```
- Passed: 30   Failed: 0
+ Passed: 39   Failed: 0
 Both pipelines are live end to end for nginx.
 ```
 Exit code `0`.
@@ -294,15 +294,17 @@ kubectl -n logging logs -f job/gitops-smoke-test
 
 Design to explain: **Alertmanager → `POST /alert` → triage-agent (FastAPI + OpenAI Agents SDK, Gemini via OpenAI-compatible API) → 3 MCP servers (Prometheus :8001, Elasticsearch :8002, Kubernetes :8003) → structured `TriageNote`**. The agent only reads and suggests commands; humans act.
 
-### 5.1 Build and import local images
-1. **Proves:** *"How do custom images get into an air-gapped local cluster?"*
+### 5.1 Container CI-to-GitOps (GHCR immutable images + optional local fallback)
+1. **Proves:** *"How are custom images built, scanned, and rolled out without manual `docker push` or `ctr` hacks?"*
 2. **Command:**
 ```bash
-make triage-build
-docker exec $(docker ps --filter ancestor=rancher/k3s:latest --format '{{.Names}}' | head -n1) ctr images ls | grep obs-
+grep -n "image:" gitops/manifests/triage/mcp-servers.yaml gitops/manifests/triage/triage-agent.yaml
+kubectl -n triage get pods -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+# Optional offline local fallback only:
+# make triage-build
 ```
-3. **Under the hood:** `docker build` makes `obs-mcp-servers:local` (from `agents/mcp-servers`, used by all 3 MCP Deployments with different commands) and `obs-triage-agent:local` (from `agents/triage-agent`). `docker save | docker exec -i <k3s> ctr images import -` loads them into k3s's containerd. Deployments use `imagePullPolicy: IfNotPresent` so k3s never tries to pull them.
-4. **Expected:** build output ends with both images tagged; `ctr images ls` lists `docker.io/library/obs-mcp-servers:local` and `docker.io/library/obs-triage-agent:local`.
+3. **Under the hood:** `.github/workflows/triage-images.yml` triggers on pushes to `agents/**` (or `workflow_dispatch`), builds `obs-mcp-servers` and `obs-triage-agent` (`linux/amd64`), scans both with **Trivy** (blocking on fixable `CRITICAL` CVEs), pushes immutable `:sha-<7chars>` and `:latest` tags to GHCR (`ghcr.io/zeyad200445/...`), and auto-commits the immutable tags back into `gitops/manifests/triage/` (`[skip ci]`). Argo CD pulls them automatically on both `k3s` and `GKE` (`imagePullPolicy: IfNotPresent`). `make triage-build` remains an optional local dev fallback.
+4. **Expected:** manifests and running pods both show `ghcr.io/zeyad200445/obs-mcp-servers:sha-<7>` and `ghcr.io/zeyad200445/obs-triage-agent:sha-<7>`.
 
 ### 5.2 GitOps deployment
 1. **Proves:** *"Is Layer E deployed by Git, not by hand?"*
@@ -418,13 +420,13 @@ kubectl -n triage exec deploy/triage-agent -- ls /data/triage
 | Full bring-up from scratch | `make all` | Requires SealedSecrets committed *for the new cluster's key*. |
 
 > [!WARNING]
-> After a full teardown, the new cluster has a **new Sealed Secrets key pair**, so the old `gitops/secrets/local/*.yaml` cannot be decrypted. Run `make deploy`, then `make seal` (supplying the previous `KIBANA_ENCRYPTION_KEY` if you want to keep it), commit and push `gitops/secrets/`, and then `make gitops-wait`. Also rerun `make triage-build`, because the k3s image store is recreated.
+> After a full teardown, the new cluster has a **new Sealed Secrets key pair**, so the old `gitops/secrets/local/*.yaml` cannot be decrypted. Run `make deploy`, then `make seal` (supplying the previous `KIBANA_ENCRYPTION_KEY` if you want to keep it), commit and push `gitops/secrets/`, and then `make gitops-wait`. Layer E images are pulled automatically from GHCR (only re-run `make triage-build` if using the optional local image fallback).
 
 ---
 
 ## 7. One-Minute Architecture Answer
 
-*Terraform provisions the (emulated) GCP project and a GKE cluster, locally a real k3s container created by floci-gcp. One Ansible playbook bootstraps Argo CD Core, the Sealed Secrets controller and a single root Application. From then on Git is the source of truth: Argo CD deploys 9 child apps in ordered sync waves (0–7): platform base and sealed secrets, Elasticsearch, Logstash, Filebeat and Kibana, kube-prometheus-stack, the GCP exporter, a PostSync smoke test, and a read-only AI triage agent with 3 MCP servers. Secrets are encrypted before they ever reach Git. Self-heal reverts manual drift. `make smoke` proves 30 end-to-end checks, and `make triage-eval` measures the AI agent against 4 injected faults.*
+*Terraform provisions the (emulated) GCP project and a GKE cluster, locally a real k3s container created by floci-gcp. One Ansible playbook bootstraps Argo CD Core, the Sealed Secrets controller and a single root Application. From then on Git is the source of truth: Argo CD deploys 9 child apps in ordered sync waves (0–7): platform base and sealed secrets, Elasticsearch, Logstash, Filebeat and Kibana, kube-prometheus-stack, the GCP exporter, a PostSync smoke test, and a read-only AI triage agent with 3 MCP servers. Secrets are encrypted before they ever reach Git. Self-heal reverts manual drift. `make smoke` proves 39 end-to-end checks, and `make triage-eval` measures the AI agent against 4 injected faults.*
 
 | Likely question | Jump to |
 |---|---|

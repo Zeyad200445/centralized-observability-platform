@@ -228,22 +228,25 @@ all: gitops-secrets-check up local-apply kubeconfig deploy gitops-wait workload 
 clean: local-destroy nuke ## Tear everything down
 
 # --- Layer E: Read-Only Alert-Triage Agent ---------------------------------
+# Production & default images are built, Trivy-scanned, and pushed to GHCR by
+# `.github/workflows/triage-images.yml` (which auto-bumps gitops/manifests/triage/).
+# `triage-build` remains as an optional local-only dev fallback for k3s.
 .PHONY: triage-build triage-deploy triage-logs triage-eval
 
-triage-build:
+triage-build: ## (Optional local fallback) Build triage images locally & import into k3s
 	docker build -t obs-mcp-servers:local agents/mcp-servers
 	docker build -t obs-triage-agent:local agents/triage-agent
 	@K3S_CONTAINER=$$(docker ps --filter "ancestor=rancher/k3s:latest" --format "{{.Names}}" | head -n 1); \
 	docker save obs-mcp-servers:local obs-triage-agent:local | docker exec -i "$$K3S_CONTAINER" ctr images import -
 
-triage-deploy:
+triage-deploy: ## Hard-refresh Argo CD root + triage-agent apps and list triage pods
 	@echo "Triage is GitOps-managed (Argo CD app 'triage-agent', wave 7). Refreshing root + triage-agent..."
 	@KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n argocd annotate application root argocd.argoproj.io/refresh=hard --overwrite
 	@KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n argocd annotate application triage-agent argocd.argoproj.io/refresh=hard --overwrite 2>/dev/null || true
 	@KUBECONFIG=$(KUBECONFIG_FILE) kubectl -n triage get pods
 
-triage-logs:
+triage-logs: ## Tail Layer E triage-agent JSON audit logs
 	KUBECONFIG=.floci/kubeconfig kubectl -n triage logs -l app=triage-agent --tail=50 -f
 
-triage-eval:
+triage-eval: ## Run 4-fault live evaluation harness against triage-agent
 	. agents/.venv/bin/activate && KUBECONFIG=.floci/kubeconfig python3 agents/eval/run_eval.py

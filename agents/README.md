@@ -8,10 +8,11 @@ An autonomous, strictly **read-only** SRE alert-triage service deployed on top o
 
 ## Current Status & Verified Baseline
 
-All phases (Phases 0–5 and the GitOps migration) are **Completed ✅** and verified end-to-end on the local `floci-gcp` + `k3s` cluster (`feat/gitops-argocd`):
+All phases (Phases 0–5, GitOps migration, and Container CI-to-GitOps via GHCR) are **Completed ✅** and verified end-to-end on the local `floci-gcp` + `k3s` cluster (`main`):
 
+- **Container CI-to-GitOps (`.github/workflows/triage-images.yml`):** Builds `linux/amd64` images, scans with **Trivy** (blocking on fixable `CRITICAL` CVEs), pushes immutable `:sha-<7chars>` and `:latest` tags to GHCR, and auto-commits updated tags to `gitops/manifests/triage/` (`[skip ci]`).
 - **GitOps Deployment:** `triage-agent` Argo CD Application `Synced` + `Healthy` (4/4 pods `1/1 Running` in namespace `triage`).
-- **Smoke Test (`make smoke`):** **30 / 30 passed**, including Layer E deployment readiness, RBAC `kubectl auth can-i` assertions, `/healthz`, and `/metrics`.
+- **Smoke Test (`make smoke`):** **39 / 39 passed**, including Layer E deployment readiness, RBAC `kubectl auth can-i` assertions, `/healthz`, and `/metrics`.
 - **Fault-Injection Evaluation (`make triage-eval`):** **4 / 4 hit rate** across live faults (`CrashLoopBackOff`, `ImagePullBackOff`, `OOMKilled`, `ReadinessProbe`).
 
 For live demo / defense commands and expected outputs, see [`docs/DEMO_DEFENSE_RUNBOOK.md`](../docs/DEMO_DEFENSE_RUNBOOK.md#5-layer-e--ai-alert-triage-agent--mcp-servers).
@@ -22,10 +23,10 @@ For live demo / defense commands and expected outputs, see [`docs/DEMO_DEFENSE_R
 
 | Component | Port | Image (`imagePullPolicy: IfNotPresent`) | ServiceAccount & Token | Secrets (`triage` ns, from SealedSecrets) |
 |---|---|---|---|---|
-| `prometheus-mcp` | `8001` | `obs-mcp-servers:local` | `prometheus-mcp` (`automountServiceAccountToken: false`) | none |
-| `elasticsearch-mcp` | `8002` | `obs-mcp-servers:local` | `elasticsearch-mcp` (`automountServiceAccountToken: false`) | `triage-es-credentials` (`username`, `password` for ES HTTP Basic Auth) |
-| `kubernetes-mcp` | `8003` | `obs-mcp-servers:local` | `kubernetes-mcp` (bound to `ClusterRole/obs-triage-reader`) | none |
-| `triage-agent` | `8080` | `obs-triage-agent:local` | `triage-agent` (`automountServiceAccountToken: false`) | `triage-llm-credentials` (`api_key` -> `TRIAGE_LLM_API_KEY`) |
+| `prometheus-mcp` | `8001` | `ghcr.io/zeyad200445/obs-mcp-servers:sha-<7>` | `prometheus-mcp` (`automountServiceAccountToken: false`) | none |
+| `elasticsearch-mcp` | `8002` | `ghcr.io/zeyad200445/obs-mcp-servers:sha-<7>` | `elasticsearch-mcp` (`automountServiceAccountToken: false`) | `triage-es-credentials` (`username`, `password` for ES HTTP Basic Auth) |
+| `kubernetes-mcp` | `8003` | `ghcr.io/zeyad200445/obs-mcp-servers:sha-<7>` | `kubernetes-mcp` (bound to `ClusterRole/obs-triage-reader`) | none |
+| `triage-agent` | `8080` | `ghcr.io/zeyad200445/obs-triage-agent:sha-<7>` | `triage-agent` (`automountServiceAccountToken: false`) | `triage-llm-credentials` (`api_key` -> `TRIAGE_LLM_API_KEY`) |
 
 - **Manifests:** [`gitops/manifests/triage/`](../gitops/manifests/triage/) (`rbac-pvc.yaml`, `mcp-servers.yaml`, `triage-agent.yaml`, `runbooks-configmap.yaml`).
 - **Namespace & Secrets:** The `triage` namespace is created in wave 0 (`platform-base`) so `triage-es-credentials` and `triage-llm-credentials` (sealed by `scripts/seal-secrets.sh` into `gitops/secrets/<env>/`) decrypt before wave 7 syncs.
@@ -72,11 +73,12 @@ Implemented inside `agents/triage-agent/app/` using **OpenAI Agents SDK**:
    - `GET /metrics`: exposes `triage_runs_total{alertname,outcome}`, `triage_duration_seconds{alertname}`, and `triage_tool_calls_total{alertname}` (scraped via `ServiceMonitor/triage-agent`).
 2. **Containerization:** Non-root `Dockerfile`s for `obs-mcp-servers:local` and `obs-triage-agent:local`.
 
-### Phase 4 — GitOps Migration, SealedSecrets & Smoke Test Integration (Completed ✅)
-Migrated from legacy Ansible templates to full Argo CD GitOps:
+### Phase 4 — GitOps Migration, SealedSecrets & Container CI-to-GitOps (Completed ✅)
+Migrated from legacy Ansible templates to full Argo CD GitOps + automated GHCR publishing:
 1. **Manifests:** `gitops/manifests/triage/` deployed by wave-7 Argo CD app `gitops/apps/templates/triage-agent.yaml`.
-2. **SealedSecrets:** `scripts/seal-secrets.sh` seals `triage-es-credentials` and `triage-llm-credentials` into `gitops/secrets/<env>/`, synced by wave-0 `platform-base`.
-3. **Makefile & Smoke Test:** `make triage-build` (build & `ctr` import into k3s), `make triage-deploy` (GitOps hard-refresh), `make triage-logs`, `make triage-eval`, and Section 7 of `scripts/smoke-test.sh`.
+2. **Container CI-to-GitOps (`.github/workflows/triage-images.yml`):** Builds `linux/amd64` images, scans with Trivy (blocking on fixable `CRITICAL` CVEs), pushes immutable `:sha-<7chars>` and `:latest` tags to GHCR (`ghcr.io/zeyad200445/obs-{mcp-servers,triage-agent}`), and auto-commits updated tags to `gitops/manifests/triage/` (`[skip ci]`).
+3. **SealedSecrets:** `scripts/seal-secrets.sh` seals `triage-es-credentials` and `triage-llm-credentials` into `gitops/secrets/<env>/`, synced by wave-0 `platform-base`.
+4. **Makefile & Smoke Test:** `make triage-deploy` (GitOps hard-refresh), `make triage-logs`, `make triage-eval`, `make triage-build` (optional local-only dev fallback), and Section 7 of `scripts/smoke-test.sh`.
 
 ### Phase 5 — Evaluation Harness & Live Fault Injection (Completed ✅ — 4/4 Verified)
 `agents/eval/run_eval.py` (`make triage-eval`) injects 4 live faults into namespace `workload`, triggers `POST /alert`, polls `GET /triage/{fingerprint}`, scores the returned `TriageNote` against expected root-cause keywords, and cleans up each fault pod:
@@ -94,8 +96,9 @@ Migrated from legacy Ansible templates to full Argo CD GitOps:
 
 ```bash
 export KUBECONFIG=$PWD/.floci/kubeconfig
-make triage-build     # Build obs-mcp-servers:local & obs-triage-agent:local and import into k3s
-make triage-deploy    # Hard-refresh Argo CD root + triage-agent apps and list triage pods
+make triage-deploy    # Hard-refresh Argo CD root + triage-agent apps (pulls immutable GHCR images)
 make triage-logs      # Tail JSON AuditHooks + triage_complete logs
 make triage-eval      # Run 4/4 fault-injection eval (requires agents/.venv with httpx)
+# Optional local dev fallback (only when testing uncommitted agents/ changes offline):
+# make triage-build   # Build obs-mcp-servers:local & obs-triage-agent:local and import into k3s
 ```
