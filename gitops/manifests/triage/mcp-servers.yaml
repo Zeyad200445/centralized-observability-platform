@@ -20,7 +20,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: prometheus-mcp
-          image: "ghcr.io/zeyad200445/obs-mcp-servers:latest"
+          image: "ghcr.io/zeyad200445/obs-mcp-servers:sha-26ace34"
           imagePullPolicy: IfNotPresent
           command: ["python3", "prometheus_mcp.py"]
           ports:
@@ -67,7 +67,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: elasticsearch-mcp
-          image: "ghcr.io/zeyad200445/obs-mcp-servers:latest"
+          image: "ghcr.io/zeyad200445/obs-mcp-servers:sha-26ace34"
           imagePullPolicy: IfNotPresent
           command: ["python3", "elasticsearch_mcp.py"]
           ports:
@@ -125,7 +125,7 @@ spec:
       serviceAccountName: kubernetes-mcp
       containers:
         - name: kubernetes-mcp
-          image: "ghcr.io/zeyad200445/obs-mcp-servers:latest"
+          image: "ghcr.io/zeyad200445/obs-mcp-servers:sha-26ace34"
           imagePullPolicy: IfNotPresent
           command: ["python3", "kubernetes_mcp.py"]
           ports:
