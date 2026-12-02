@@ -19,7 +19,7 @@ spec:
   project: default
   source:
     repoURL: https://github.com/Zeyad200445/centralized-observability-platform.git
-    targetRevision: feat/gitops-argocd
+    targetRevision: main
     path: gitops/apps
     helm:
       parameters:
