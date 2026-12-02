@@ -67,7 +67,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=obs-triage-agent
 
       - name: Scan obs-mcp-servers with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@master
         with:
           scan-type: "image"
           image-ref: "${{ env.MCP_IMAGE }}:${{ env.IMAGE_TAG }}"
@@ -77,7 +77,7 @@ jobs:
           severity: "CRITICAL"
 
       - name: Scan obs-triage-agent with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@master
         with:
           scan-type: "image"
           image-ref: "${{ env.AGENT_IMAGE }}:${{ env.IMAGE_TAG }}"
