@@ -27,11 +27,8 @@ spec:
   ignoreDifferences:
     - group: apps
       kind: StatefulSet
-      jqPathExpressions:
-        - .spec.volumeClaimTemplates[].apiVersion
-        - .spec.volumeClaimTemplates[].kind
-        - .spec.volumeClaimTemplates[].metadata.creationTimestamp
-        - .spec.volumeClaimTemplates[].spec.volumeMode
-        - .spec.volumeClaimTemplates[].status
-        - .spec.persistentVolumeClaimRetentionPolicy
+      jsonPointers:
+        - /spec/volumeClaimTemplates
+        - /spec/persistentVolumeClaimRetentionPolicy
+        - /spec/template/metadata/annotations
   {{- include "obs.syncPolicy" . | nindent 2 }}

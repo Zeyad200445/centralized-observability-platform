@@ -18,6 +18,11 @@ spec:
     server: https://kubernetes.default.svc
     namespace: monitoring
   ignoreDifferences:
+    - group: monitoring.coreos.com
+      kind: ServiceMonitor
+      jsonPointers:
+        - /spec/endpoints/0/relabelings
+        - /spec/endpoints/0/metricRelabelings
     - group: policy
       kind: PodDisruptionBudget
       jsonPointers:
