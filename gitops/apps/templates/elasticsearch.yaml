@@ -24,4 +24,14 @@ spec:
   destination:
     server: https://kubernetes.default.svc
     namespace: logging
+  ignoreDifferences:
+    - group: apps
+      kind: StatefulSet
+      jqPathExpressions:
+        - .spec.volumeClaimTemplates[].apiVersion
+        - .spec.volumeClaimTemplates[].kind
+        - .spec.volumeClaimTemplates[].metadata.creationTimestamp
+        - .spec.volumeClaimTemplates[].spec.volumeMode
+        - .spec.volumeClaimTemplates[].status
+        - .spec.persistentVolumeClaimRetentionPolicy
   {{- include "obs.syncPolicy" . | nindent 2 }}

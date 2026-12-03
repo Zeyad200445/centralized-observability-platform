@@ -17,4 +17,9 @@ spec:
   destination:
     server: https://kubernetes.default.svc
     namespace: monitoring
+  ignoreDifferences:
+    - group: policy
+      kind: PodDisruptionBudget
+      jsonPointers:
+        - /spec/unhealthyPodEvictionPolicy
   {{- include "obs.syncPolicy" . | nindent 2 }}

@@ -222,10 +222,6 @@ spec:
         - name: tmp
           emptyDir: {}
 
-      # Keep the exporter off nodes reserved for stateful log storage.
-      tolerations: []
-      nodeSelector: {}
-
 ---
 # ---------------------------------------------------------------------------
 # Service: stable ClusterIP endpoint for Prometheus to scrape.

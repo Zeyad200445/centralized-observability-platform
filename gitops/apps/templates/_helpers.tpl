@@ -7,6 +7,7 @@ syncPolicy:
   syncOptions:
     - CreateNamespace=true
     - ServerSideApply=true
+    - RespectIgnoreDifferences=true
   retry:
     limit: 5
     backoff:
